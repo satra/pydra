@@ -748,30 +748,47 @@ def test_ready_mark_fills_gpu_mem(pool):
     assert ready["hardware"]["gpus"][0]["product"] == "NVIDIA H100 80GB HBM3"
 
 
-def test_ready_mark_fills_mem(pool):
-    """A class with ``mem=None`` takes the host memory the worker may use; a declared ``mem`` is
-    kept."""
+def test_ready_mark_fills_mem_with_the_allocation_share(pool):
+    """A class with ``mem=None`` takes its share of the allocation, divided among the workers its
+    substrate says share it; with no share stated it stays None; a declared ``mem`` is kept.
+    """
     from pydra.workers.pool.samples import HardwareClass
 
     hardware = lambda: HardwareClass(cpus=4, mem=8 << 30)  # noqa: E731
-    worker, code = _run(pool, _class("cpu"), hardware=hardware)
-    assert code == 0 and worker.cls.mem == 8 << 30
+    worker, code = _run(pool, _class("cpu"), hardware=hardware, share=2)
+    assert code == 0 and worker.cls.mem == 4 << 30
     ready = pool.pool.worker_record(worker.token, "ready.json")
-    assert ready["mem"] == 8 << 30 and ready["hardware"]["mem"] == 8 << 30
-    declared, code = _run(pool, _class("cpu", mem="2G"), hardware=hardware)
+    assert ready["mem"] == 4 << 30 and ready["hardware"]["mem"] == 8 << 30
+    unstated, code = _run(pool, _class("cpu"), hardware=hardware)
+    assert code == 0 and unstated.cls.mem is None
+    declared, code = _run(pool, _class("cpu", mem="2G"), hardware=hardware, share=2)
     assert code == 0 and declared.cls.mem == 2 << 30
 
 
 def test_check_hardware_fills_mem_on_every_device():
-    """``mem`` is filled on a CUDA class as on a CPU class, and stays None when unread."""
+    """``mem`` is filled on a CUDA class as on a CPU class, only with a share, and stays None
+    when unread."""
     from pydra.workers.pool.samples import Gpu, HardwareClass
     from pydra.workers.pool.worker import check_hardware
 
     gpu = WorkerClass(name="g", device="cuda", gpus=1)
     hardware = HardwareClass("cuda", (Gpu("H100", 80 << 30),), 4, mem=64 << 30)
-    assert check_hardware(gpu, hardware).mem == 64 << 30
+    assert check_hardware(gpu, hardware, share=1).mem == 64 << 30
+    assert check_hardware(gpu, hardware, share=4).mem == 16 << 30
+    assert check_hardware(gpu, hardware).mem is None
     cpu = WorkerClass(name="c", device="cpu")
-    assert check_hardware(cpu, HardwareClass(cpus=4)).mem is None
+    assert check_hardware(cpu, HardwareClass(cpus=4), share=1).mem is None
+
+
+def test_main_passes_the_share(monkeypatch):
+    from pydra.workers.pool import worker as worker_module
+
+    seen = {}
+    monkeypatch.setattr(worker_module, "run_worker", lambda *a, **kw: seen.update(kw))
+    worker_module.main(["--root", "r", "--class", "c", "--share", "2"])
+    assert seen["share"] == 2
+    worker_module.main(["--root", "r", "--class", "c"])
+    assert seen["share"] is None
 
 
 def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
@@ -1977,10 +1994,10 @@ def test_allocated_memory_is_the_tightest_cgroup_limit(tmp_path, monkeypatch):
     )
     assert samples.allocated_memory(*v1) == 4 << 30
     unlimited = _cgroup(tmp_path / "none", "0::/\n", {})
-    assert samples.allocated_memory(*unlimited) == 512 << 30
-    assert samples.allocated_memory(tmp_path / "absent", tmp_path) == 512 << 30
-    monkeypatch.setattr(samples, "_physical_memory", lambda: None)
+    assert samples.allocated_memory(*unlimited) is None
     assert samples.allocated_memory(tmp_path / "absent", tmp_path) is None
+    monkeypatch.setattr(samples, "_physical_memory", lambda: 2 << 30)
+    assert samples.allocated_memory(*v2) == 2 << 30
 
 
 def test_read_hardware_reads_allocated_memory(tmp_path, monkeypatch):
