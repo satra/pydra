@@ -163,7 +163,8 @@ def _gpu_type_matches(gpu_type: str, product: str) -> bool:
 
 
 def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
-    """The class with ``mem`` and ``gpu_mem`` filled from ``hardware`` when they are None.
+    """The class with ``mem`` and ``gpu_mem`` filled from ``hardware`` when they are None, and
+    ``gpu_mem`` clamped to the smallest granted card's memory.
 
     Raises
     ------
@@ -191,10 +192,11 @@ def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
                 f"class {cls.name!r} is gpu_type {cls.gpu_type!r}; this worker was granted "
                 f"{', '.join(other)}"
             )
-    if cls.gpu_mem is None:
-        known = [g.memory for g in granted if g.memory is not None]
-        if known and len(known) == len(granted):
-            cls = attrs.evolve(cls, gpu_mem=min(known))
+    known = [g.memory for g in granted if g.memory is not None]
+    if known and len(known) == len(granted):
+        card = min(known)
+        if cls.gpu_mem is None or cls.gpu_mem > card:
+            cls = attrs.evolve(cls, gpu_mem=card)
     return cls
 
 
@@ -550,7 +552,7 @@ class Worker:
         self._serving: dict[int, serving] = {}
         self._uses = 0
         self._seq = 0
-        self._filled_gpu_mem = False
+        self._read_gpu_mem = False
         self._baseline_bytes: int | None = None
         self._device_baseline: int | None = None
         self._device_read = False
@@ -736,7 +738,7 @@ class Worker:
             except WrongHardware as err:
                 logger.error("refusing to start: %s", err)
                 return EXIT_HARDWARE
-            self._filled_gpu_mem = cls.gpu_mem is None and self.cls.gpu_mem is not None
+            self._read_gpu_mem = self.cls.gpu_mem != cls.gpu_mem
             from pydra.engine import resident
 
             resident.set_process_device(self._device())
@@ -1300,9 +1302,10 @@ class Worker:
 
     def _refuse(self, claim: Claim, jobs: list[tuple[TicketJob, "Job"]]) -> bool:
         """Withdraw the ticket's jobs (reason ``refused``) when a class whose ``gpu_mem`` was unknown
-        reads less device memory than one of them declares (RFC 0005 sections 3.3, 6).
+        or above its card reads less device memory than one of them declares (RFC 0005 sections
+        3.3, 6).
         """
-        if not self._filled_gpu_mem:
+        if not self._read_gpu_mem:
             return False
         share = self.cls.gpu_mem // self.cls.workers_per_device
         need = max(
