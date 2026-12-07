@@ -163,7 +163,7 @@ def _gpu_type_matches(gpu_type: str, product: str) -> bool:
 
 
 def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
-    """The class with ``gpu_mem`` filled from ``hardware`` when it is None.
+    """The class with ``mem`` and ``gpu_mem`` filled from ``hardware`` when they are None.
 
     Raises
     ------
@@ -171,6 +171,8 @@ def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
         Fewer devices than ``gpus`` (or none on a CUDA class), or a device whose product is not the
         class's ``gpu_type``.
     """
+    if cls.mem is None and hardware.mem is not None:
+        cls = attrs.evolve(cls, mem=hardware.mem)
     wanted = cls.gpus or (1 if cls.device == "cuda" else 0)
     if not wanted:
         return cls
@@ -745,6 +747,7 @@ class Worker:
                 {
                     "class": self.cls.name,
                     "gpu_mem": self.cls.gpu_mem,
+                    "mem": self.cls.mem,
                     "hardware": hardware.to_json(),
                     "host": _host_token(),
                     "started": time.time(),
