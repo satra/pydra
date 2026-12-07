@@ -52,7 +52,7 @@ class HardwareClass:
     cpus : int or None
         The CPUs this process may run on.
     mem : int or None
-        The host bytes this process may use (`allocated_memory`).
+        The host bytes this process's allocation holds (`allocated_memory`).
     """
 
     device: str = "cpu"
@@ -119,13 +119,14 @@ def _cgroup_limits(proc: Path, mount: Path) -> list[int]:
 def allocated_memory(
     proc: Path = Path("/proc/self/cgroup"), mount: Path = Path("/sys/fs/cgroup")
 ) -> int | None:
-    """The host bytes this process may use: the tightest cgroup memory limit over its cgroup and
-    its ancestors (a Slurm job's or a container's allocation), within the host's physical memory;
-    None when neither can be read."""
-    known = [
-        m for m in (_physical_memory(), *_cgroup_limits(proc, mount)) if m is not None
-    ]
-    return min(known) if known else None
+    """The host bytes this process's allocation holds: the tightest cgroup memory limit over its
+    cgroup and its ancestors (a Slurm job's or a container's), within the host's physical memory;
+    None when no limit is set or none can be read."""
+    limits = _cgroup_limits(proc, mount)
+    if not limits:
+        return None
+    physical = _physical_memory()
+    return min(limits if physical is None else [*limits, physical])
 
 
 class _Unmapped(ValueError):
