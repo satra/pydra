@@ -102,6 +102,7 @@ __all__ = [
     "Worker",
     "WrongHardware",
     "check_hardware",
+    "clamp_gpu_mem",
     "class_from_record",
     "class_record",
     "main",
@@ -165,9 +166,9 @@ def _gpu_type_matches(gpu_type: str, product: str) -> bool:
 def check_hardware(
     cls: WorkerClass, hardware: HardwareClass, share: int | None = None
 ) -> WorkerClass:
-    """The class with ``gpu_mem`` filled from ``hardware`` when it is None and clamped to the
-    smallest granted card's memory, and ``mem`` filled when it is None with the allocation's
-    memory over ``share``, the workers its substrate says share the allocation (None: not filled).
+    """The class with ``gpu_mem`` filled from ``hardware`` when it is None, and ``mem`` filled
+    when it is None with the allocation's memory over ``share``, the workers its substrate says
+    share the allocation (None: not filled).
 
     Raises
     ------
@@ -195,12 +196,28 @@ def check_hardware(
                 f"class {cls.name!r} is gpu_type {cls.gpu_type!r}; this worker was granted "
                 f"{', '.join(other)}"
             )
-    known = [g.memory for g in granted if g.memory is not None]
-    if known and len(known) == len(granted):
-        card = min(known)
-        if cls.gpu_mem is None or cls.gpu_mem > card:
-            cls = attrs.evolve(cls, gpu_mem=card)
+    card = _card_memory(cls, hardware)
+    if cls.gpu_mem is None and card is not None:
+        cls = attrs.evolve(cls, gpu_mem=card)
     return cls
+
+
+def _card_memory(cls: WorkerClass, hardware: HardwareClass) -> int | None:
+    """The smallest memory of the cards ``hardware`` grants a worker of ``cls``; None when one is
+    unknown or none is granted."""
+    granted = hardware.gpus[: cls.gpus or (1 if cls.device == "cuda" else 0)]
+    known = [g.memory for g in granted if g.memory is not None]
+    return min(known) if known and len(known) == len(granted) else None
+
+
+def clamp_gpu_mem(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
+    """The class with a ``gpu_mem`` above the smallest granted card's memory set to that memory:
+    what a worker's resident budget is taken from. Placement, re-judgement and calibration keep
+    the declared class."""
+    card = _card_memory(cls, hardware)
+    if cls.gpu_mem is None or card is None or cls.gpu_mem <= card:
+        return cls
+    return attrs.evolve(cls, gpu_mem=card)
 
 
 def _host_token() -> str | None:
@@ -562,7 +579,8 @@ class Worker:
         self._serving: dict[int, serving] = {}
         self._uses = 0
         self._seq = 0
-        self._read_gpu_mem = False
+        self._filled_gpu_mem = False
+        self._budget_cls: WorkerClass | None = None
         self._baseline_bytes: int | None = None
         self._device_baseline: int | None = None
         self._device_read = False
@@ -748,7 +766,16 @@ class Worker:
             except WrongHardware as err:
                 logger.error("refusing to start: %s", err)
                 return EXIT_HARDWARE
-            self._read_gpu_mem = self.cls.gpu_mem != cls.gpu_mem
+            self._filled_gpu_mem = cls.gpu_mem is None and self.cls.gpu_mem is not None
+            self._budget_cls = clamp_gpu_mem(self.cls, hardware)
+            if self._budget_cls.gpu_mem != self.cls.gpu_mem:
+                logger.warning(
+                    "class %r declares gpu_mem %d bytes; the card has %d: the resident budget "
+                    "uses the card's",
+                    cls.name,
+                    self.cls.gpu_mem,
+                    self._budget_cls.gpu_mem,
+                )
             from pydra.engine import resident
 
             resident.set_process_device(self._device())
@@ -849,11 +876,12 @@ class Worker:
         return Device()
 
     def _resident_budget(self):
-        """The resident set's budget: the class's grant (`fit._grants`) less the worker's
-        baseline host and device bytes, each where it has been read."""
+        """The resident set's budget: the grant (`fit._grants`) of the class with its ``gpu_mem``
+        clamped to the card (`clamp_gpu_mem`), less the worker's baseline host and device bytes,
+        each where it has been read."""
         from pydra.engine.resident import Footprint
 
-        grant = Footprint(**_grants(self.cls))
+        grant = Footprint(**_grants(self._budget_cls or self.cls))
         return Footprint(
             host=_less(grant.host, self._baseline_bytes),
             device=_less(grant.device, self._device_baseline),
@@ -1312,10 +1340,9 @@ class Worker:
 
     def _refuse(self, claim: Claim, jobs: list[tuple[TicketJob, "Job"]]) -> bool:
         """Withdraw the ticket's jobs (reason ``refused``) when a class whose ``gpu_mem`` was unknown
-        or above its card reads less device memory than one of them declares (RFC 0005 sections
-        3.3, 6).
+        reads less device memory than one of them declares (RFC 0005 sections 3.3, 6).
         """
-        if not self._read_gpu_mem:
+        if not self._filled_gpu_mem:
             return False
         share = self.cls.gpu_mem // self.cls.workers_per_device
         need = max(
