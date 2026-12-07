@@ -61,7 +61,8 @@ class WorkerClass:
     """A kind of worker a substrate can start.
 
     Sizes are bytes; they may be written ``"40G"`` and are converted. ``env`` is set over the
-    environment each worker a substrate starts inherits.
+    environment each worker a substrate starts inherits; it is for settings, not secrets, since it
+    is stored in the class record, logged and, on Slurm, visible in the job's accounting.
     """
 
     name: str

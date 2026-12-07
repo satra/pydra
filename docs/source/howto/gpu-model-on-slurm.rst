@@ -106,6 +106,8 @@ that requires one names it there). A class that sets an option the substrate set
 and sets ``CUDA_VISIBLE_DEVICES``; a worker that finds hardware other than its class names (an
 ``a100`` class granted an H100) refuses to start. A class's ``env`` (for example
 ``{"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}``) is set over each worker's environment.
+It is for settings, not secrets: it is stored in the pool's class record, logged, and visible in
+Slurm accounting as part of the job's command.
 A class is broken, and its jobs are reported not
 run (held, never failed) with the latest start error, after ``FaultBudgets.start_failures`` failed
 starts, or at a failed start once ``PoolSettings.start_deadline_failures`` starts have failed in a
