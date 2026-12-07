@@ -366,7 +366,8 @@ class PydraEntryV1:
         StoreUnavailable
             Any other ``OSError``.
         UnknownOutput
-            ``outputs`` names an output the entry does not hold; it is left in place.
+            ``outputs`` names an output the entry, once verified, does not hold; it is left in
+            place.
         """
         if trust not in TRUSTS:
             raise ValueError(f"trust must be one of {TRUSTS}, got {trust!r}")
@@ -434,13 +435,6 @@ class PydraEntryV1:
             raise CorruptEntry(f"{unlisted[0]} is in the entry but not in entry.json")
         if "context.json" not in members:
             raise CorruptEntry("entry.json does not list context.json")
-        if outputs is not None:
-            unknown = sorted(set(outputs) - set(doc["outputs"]))
-            if unknown:
-                raise UnknownOutput(
-                    f"the entry holds no output {unknown[0]!r}; it holds "
-                    f"{sorted(doc['outputs'])}"
-                )
         digest = output_digest(doc["outputs"])
         if digest != doc["digest"]:
             raise CorruptEntry("the outputs do not give the recorded output digest")
@@ -459,6 +453,13 @@ class PydraEntryV1:
             raise MisfiledEntry(
                 "the entry's key record does not digest to its checksum"
             )
+        if outputs is not None:
+            unknown = sorted(set(outputs) - set(doc["outputs"]))
+            if unknown:
+                raise UnknownOutput(
+                    f"the entry holds no output {unknown[0]!r}; it holds "
+                    f"{sorted(doc['outputs'])}"
+                )
         blobs: dict[str, bytes] = {}
 
         def fetch(name: str) -> bytes:
