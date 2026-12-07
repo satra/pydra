@@ -774,9 +774,27 @@ def test_check_hardware_fills_mem_on_every_device():
     assert check_hardware(cpu, HardwareClass(cpus=4)).mem is None
 
 
-def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
-    """On a ``gpu_mem=None`` class, a ticket declaring more device memory than the worker reads is
-    withdrawn (reason ``refused``, the memory read) and nothing runs."""
+def test_check_hardware_clamps_gpu_mem_to_the_card():
+    """A declared ``gpu_mem`` above the smallest granted card is that card's memory; one within it,
+    or over cards of unknown memory, is kept."""
+    from pydra.workers.pool.samples import Gpu, HardwareClass
+    from pydra.workers.pool.worker import check_hardware
+
+    card = 79_600 << 20
+    cls = WorkerClass(name="g", device="cuda", gpus=2, gpu_mem="80G")
+    two = HardwareClass("cuda", (Gpu("H100", 80 << 30), Gpu("H100", card)), 8)
+    assert check_hardware(cls, two).gpu_mem == card
+    within = attrs.evolve(cls, gpu_mem=40 << 30)
+    assert check_hardware(within, two).gpu_mem == 40 << 30
+    unknown = HardwareClass("cuda", (Gpu("H100", None), Gpu("H100", card)), 8)
+    assert check_hardware(cls, unknown).gpu_mem == 80 << 30
+
+
+@pytest.mark.parametrize("declared", [None, "80G"], ids=["unknown", "above-card"])
+def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks, declared):
+    """On a class whose ``gpu_mem`` is unknown or above the card, a ticket declaring more device
+    memory than the worker reads is withdrawn (reason ``refused``, the memory read) and nothing
+    runs."""
     from pydra.utils.resources import ComputeResources
 
     job = pool.job(
@@ -788,7 +806,9 @@ def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
     ran = []
     tasks.HOOK["echo"] = ran.append
     _, code = _run(
-        pool, _class("gpu", device="cuda", gpus=1), hardware=_gpu_hardware(16 << 30)
+        pool,
+        _class("gpu", device="cuda", gpus=1, gpu_mem=declared),
+        hardware=_gpu_hardware(16 << 30),
     )
     assert code == 0 and ran == []
     [outcome] = pool.outcomes("gpu")
