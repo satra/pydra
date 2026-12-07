@@ -218,6 +218,23 @@ def test_read_of_named_outputs_gives_them_alone(tmp_path):
     assert list((tmp_path / "root" / "quarantine").iterdir()) == []
 
 
+def test_a_renamed_output_is_quarantined_not_unknown(tmp_path):
+    """An output renamed in a corrupt ``entry.json``: a read naming it raises `CorruptEntry` and
+    the entry is quarantined."""
+    import json
+
+    store = make(tmp_path)
+    c = publish(store)
+    meta = entry_path(tmp_path / "root", c) / "entry.json"
+    os.chmod(meta, 0o644)
+    doc = json.loads(meta.read_text())
+    doc["outputs"]["z"] = doc["outputs"].pop("a")
+    meta.write_text(json.dumps(doc))
+    with pytest.raises(CorruptEntry):
+        store.read(c.entry, None, outputs=["a"])
+    assert len(list((tmp_path / "root" / "quarantine").iterdir())) == 1
+
+
 def test_read_of_an_entry_in_a_read_only_root(tmp_path):
     """An entry in one of the store's read-only roots is read under that root's trust and never
     moved: a corrupt one is raised and left where it is."""

@@ -2011,13 +2011,21 @@ def test_a_partial_read_verifies_every_member_it_reads(root, tmp_path):
 
 
 def test_a_partial_read_checks_the_output_digest_and_names(root, tmp_path):
-    """The output digest is still checked over every output, and a name the entry does not hold
-    is `UnknownOutput`, not a corrupt entry."""
+    """The output digest is still checked over every output, and a name an intact entry does not
+    hold is `UnknownOutput`; a renamed output in a corrupt entry is `CorruptEntry`."""
     from pydra.engine.portable.errors import UnknownOutput
 
     _partial_entry(root, tmp_path)
     with pytest.raises(UnknownOutput, match="nope"):
         read(root, outputs=frozenset({"n", "nope"}))
+    edit_entry(
+        root,
+        lambda doc: doc["outputs"].update(m=doc["outputs"].pop("n")),
+        redigest=False,
+    )
+    with pytest.raises(CorruptEntry, match="output digest"):
+        read(root, outputs=frozenset({"n"}))
+    edit_entry(root, lambda doc: doc["outputs"].update(n=doc["outputs"].pop("m")))
     edit_entry(
         root,
         lambda doc: doc["outputs"].update(blob={"$bytes": "0" * 64}),
