@@ -1229,7 +1229,17 @@ def _has_failed(node: NodeExecution, indices: ty.Any) -> bool:
         return node._partial.group_failed(indices.key)
     if not node.is_partial and len(indices) == len(node._tasks):
         return bool(node.errored or node.unrunnable)
-    return any(i in node.errored or i in node.unrunnable for i in indices)
+    return any(
+        i in node.errored
+        or i in node.unrunnable
+        or (
+            node.is_partial
+            and node._partial.spec.group_paths is None
+            and i not in node._tasks
+            and not node._may_produce(node._final_fields(i))
+        )
+        for i in indices
+    )
 
 
 def _has_succeeded(node: NodeExecution, indices: ty.Any) -> bool:

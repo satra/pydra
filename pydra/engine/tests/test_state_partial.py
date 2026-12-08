@@ -869,7 +869,6 @@ BARRIER_VALUES = {
 BARRIER_SHAPES = {
     # shape: (workflow, the barrier node, its output, or the error its entry names)
     1: (ZipStatic(x=[1, 2], y=[1, 2, 3, 4, 5, 6]), "B", "do not have same shape"),
-    2: (ZipPartials(x=[1, 2]), "C", BARRIER_VALUES[2]),
     3: (UserNdim(x=[1, 2]), "B", BARRIER_VALUES[3]),
     4: (DownCombAx(x=[1, 2]), "C", BARRIER_VALUES[4]),
     5: (SameSrc(x=[1, 2]), "B", "unsupported operand"),
@@ -879,7 +878,7 @@ BARRIER_SHAPES = {
 
 @pytest.mark.parametrize("shape", sorted(BARRIER_SHAPES))
 def test_barrier_shape_waits(shape, submitter):
-    """Each of the six barrier shapes waits for every upstream node: holding A's last
+    """Each barrier shape waits for every upstream node: holding A's last
     element back, the node has no job; then it gives today's output or error, recorded
     as an entry rather than raised out of ``ready()``"""
     task, name, expected = BARRIER_SHAPES[shape]
@@ -1211,3 +1210,392 @@ def test_expand_ready_visits_only_changed_blocks(submitter, monkeypatch):
     # block's A element finishes, and a few more for their D/group closures; visiting
     # every pending block on every round would be about n * n
     assert sum(visits) <= 6 * n, sum(visits)
+
+
+# ----------------------------------------------------------------------------------
+# Keyed zip: a scalar splitter over upstream states pairs elements by state key
+
+
+@python.define
+def Items(r: int) -> list[int]:
+    return [10 * r + i for i in range(r % 10)]
+
+
+@python.define
+def Side(r: int) -> int:
+    return 1000 * r
+
+
+@python.define
+def Shifted(xs: list[int], s: int) -> list[int]:
+    return [x + s for x in xs]
+
+
+@python.define
+def AddSum(x: int, xs: list[int]) -> int:
+    return x + sum(xs)
+
+
+@python.define
+def Add3(x: int, d: int, y: int) -> int:
+    return x + d + y
+
+
+FAILING = 31  # the one item ``FailOn`` raises on: a middle item of the record r=3
+
+
+@python.define
+def FailOn(x: int) -> int:
+    if x == FAILING:
+        raise ValueError(f"item {x} failed")
+    return x
+
+
+@python.define(outputs=["a", "b"])
+def TwoItems(r: int) -> tuple[list[int], list[int]]:
+    items = [10 * r + i for i in range(r % 10)]
+    return items, [-v for v in items]
+
+
+# records whose items are of equal (rect) and unequal (ragged) length: Items(r) has
+# r % 10 items
+DATA = {"rect": [3, 13], "ragged": [2, 3]}
+
+
+def _items(r):
+    return [10 * r + i for i in range(r % 10)]
+
+
+def _elements(rows):
+    """Each item of each record by its element key ``(record, item)``"""
+    return {(k, i): v for k, r in enumerate(rows) for i, v in enumerate(_items(r))}
+
+
+def _keyed(reader, name, extra=None):
+    """A workflow of records ``R``, their items ``A`` and per-record ``S``, two element
+    nodes ``B`` (v + 1) and ``E`` (2v), the per-record gather ``G`` of ``E``, the nodes
+    ``extra`` adds, and ``Z = reader(nodes)``"""
+
+    def construct(r: list[int]):
+        rec = workflow.add(Ident().split("x", x=r), name="R")
+        a = workflow.add(Items(r=rec.out), name="A")
+        nodes = dict(
+            rec=rec,
+            a=a,
+            s=workflow.add(Side(r=rec.out), name="S"),
+            b=workflow.add(Inc().split("x", x=a.out), name="B"),
+            e=workflow.add(Double().split("x", x=a.out), name="E"),
+            g=workflow.add(Double().split("x", x=a.out).combine("x"), name="G"),
+        )
+        nodes.update((extra or (lambda **_: {}))(**nodes))
+        z = workflow.add(reader(**nodes), name="Z")
+        return z.out
+
+    return workflow.define(construct, name=name, outputs=["out"])
+
+
+def _z(runner):
+    """Each run ``Z`` element's value by key"""
+    z = runner.exec_graph["Z"]
+    return {
+        k: runner.store.read_result(j).outputs.out
+        for k, j in z._tasks.items()
+        if j is not None and k in z.successful
+    }
+
+
+def _reads(runner, job):
+    return {p: [(j.name, i) for j, i in f] for p, f in runner.upstream(job).items()}
+
+
+def _drive(runner):
+    """Drain, recording what each ``Z`` job read at hand-out"""
+    reads = {}
+    while True:
+        jobs = runner.ready().dispatch
+        if not jobs:
+            return reads
+        for job in jobs:
+            if job.name == "Z":
+                reads[job.state_key] = _reads(runner, job)
+            finish(runner, job)
+
+
+SiblingZip = _keyed(
+    lambda b, e, **_: Add(x=b.out, d=e.out).split(("_B", "_E")), "SiblingZip"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_zip_partial_siblings_pairs_by_key(data, submitter):
+    """``("_B", "_E")`` over two element nodes of one split: one element per item, each
+    reading the same item of both"""
+    runner = runner_for(submitter, SiblingZip(r=DATA[data]))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    assert runner.exec_graph["Z"].mode == "partial"
+    expected = _elements(DATA[data])
+    assert list(runner.exec_graph["Z"]._tasks) == list(expected)
+    assert _z(runner) == {k: 3 * v + 1 for k, v in expected.items()}
+    assert reads == {k: {"x": [("B", k)], "d": [("E", k)]} for k in expected}
+
+
+def _forced_barrier(monkeypatch, name):
+    from pydra.engine import runner as runner_mod
+
+    classify = runner_mod.classify
+    monkeypatch.setattr(
+        runner_mod,
+        "classify",
+        lambda ex: ("barrier", None) if ex.name == name else classify(ex),
+    )
+
+
+def _jobs(task, path):
+    with Submitter(worker="debug", cache_root=path) as sub:
+        runner = runner_for(sub, task)
+        drain(runner)
+        assert runner.done and not runner.failed
+        c = runner.exec_graph["C"]
+        jobs = sorted(c.tasks, key=lambda j: j.state_index)
+        return (
+            c.mode,
+            [(j.state_index, j.checksum, j.task.x, j.task.d) for j in jobs],
+            outputs(runner),
+        )
+
+
+def test_zip_partials_equals_barrier_output(tmp_path, monkeypatch):
+    """Barrier shape 2 on rectangular data, now partial, keeps the elements, order,
+    values and checksums the barrier gives"""
+    mode, partial_jobs, values = _jobs(ZipPartials(x=[1, 2]), tmp_path / "p")
+    assert mode == "partial" and values == BARRIER_VALUES[2]
+    _forced_barrier(monkeypatch, "C")
+    barrier = _jobs(ZipPartials(x=[1, 2]), tmp_path / "b")
+    assert barrier == ("barrier", partial_jobs, values)
+    assert [j[0] for j in partial_jobs] == list(range(6))
+
+
+def test_zip_partials_released_per_element(submitter):
+    """Holding A's last element back, ``C``'s elements of A's first are released"""
+    runner = runner_for(submitter, ZipPartials(x=[1, 2]))
+    jobs = runner.ready().dispatch
+    held = by_name(jobs, "A")[-1]
+    released = []
+    while jobs:
+        for job in jobs:
+            if job is not held:
+                released.append((job.name, job.state_key))
+                finish(runner, job)
+        jobs = runner.ready().dispatch
+    assert [k for n, k in released if n == "C"] == [(0, 0), (0, 1), (0, 2)]
+    finish(runner, held)
+    drain(runner)
+    assert runner.done and outputs(runner) == BARRIER_VALUES[2]
+
+
+ElemSide = _keyed(
+    lambda e, s, **_: Add(x=e.out, d=s.out).split(("_E", "_S")), "ElemSide"
+)
+SideElem = _keyed(
+    lambda e, s, **_: Add(x=e.out, d=s.out).split(("_S", "_E")), "SideElem"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+@pytest.mark.parametrize("wf", [ElemSide, SideElem], ids=["E-S", "S-E"])
+def test_zip_element_with_record_node(wf, data, submitter):
+    """An element node zipped with a per-record node: each element reads its record's
+    value, whichever operand is written first"""
+    rows = DATA[data]
+    runner = runner_for(submitter, wf(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {
+        (k, i): 2 * v + 1000 * rows[k] for (k, i), v in expected.items()
+    }
+    assert reads == {
+        (k, i): {"x": [("E", (k, i))], "d": [("S", k)]} for k, i in expected
+    }
+
+
+GatherSide = _keyed(
+    lambda g, s, **_: Shifted(xs=g.out, s=s.out).split(("_G", "_S")), "GatherSide"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_zip_gather_with_record_node(data, submitter):
+    """A per-record gather zipped with a per-record node: one element per record"""
+    rows = DATA[data]
+    runner = runner_for(submitter, GatherSide(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    assert _z(runner) == {
+        (k,): [2 * v + 1000 * r for v in _items(r)] for k, r in enumerate(rows)
+    }
+    assert {k: r["s"] for k, r in reads.items()} == {(k,): [("S", k)] for k in range(2)}
+
+
+ElemGather = _keyed(
+    lambda e, g, **_: AddSum(x=e.out, xs=g.out).split(("_E", "_G")), "ElemGather"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_zip_element_with_its_gather(data, submitter):
+    """An element zipped with the gather of its record reads that record's group"""
+    rows = DATA[data]
+    runner = runner_for(submitter, ElemGather(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    total = {k: sum(2 * v for v in _items(r)) for k, r in enumerate(rows)}
+    assert _z(runner) == {(k, i): 2 * v + total[k] for (k, i), v in expected.items()}
+    assert set(reads) == set(expected)
+
+
+def _failing_key(rows):
+    (key,) = [k for k, v in _elements(rows).items() if v == FAILING]
+    return key
+
+
+ElemFailed = _keyed(
+    lambda e, f, **_: Add(x=e.out, d=f.out).split(("_E", "_F")),
+    "ElemFailed",
+    extra=lambda a, **_: {"f": workflow.add(FailOn().split("x", x=a.out), name="F")},
+)
+
+
+def _unrunnable_of(runner, name):
+    rounds, found = 0, []
+    while rounds < 64:
+        rounds += 1
+        rnd = runner.ready()
+        found += [u.index for u in rnd.unrunnable if u.node == name]
+        for job in rnd.dispatch:
+            finish(runner, job)
+        if not (rnd.dispatch or rnd.unrunnable or rnd.settled):
+            return found
+    raise AssertionError("the run did not end")
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_aligned_failed_element_fails_only_its_reader(data, submitter):
+    """One ``F`` element raises: only the ``Z`` element paired with it is unrunnable"""
+    rows = DATA[data]
+    runner = runner_for(submitter, ElemFailed(r=rows))
+    unrunnable = _unrunnable_of(runner, "Z")
+    assert runner.done and runner.failed and runner.stuck() is None
+    bad = _failing_key(rows)
+    assert unrunnable == [bad]
+    expected = _elements(rows)
+    ran = {k: v for k, v in _z(runner).items()}
+    assert ran == {k: 3 * v for k, v in expected.items() if k != bad}
+
+
+@workflow.define
+def NeverProduced(x: list[int]):
+    u = workflow.add(Two().split("x", x=x), name="U")
+    e = workflow.add(Add().split(["x", "d"], x=u.a, d=u.b), name="E")
+    w = workflow.add(Add().split(("x", "d"), x=u.a, d=u.b), name="W")
+    z = workflow.add(Add(x=e.out, d=w.out).split(("_E", "_W")), name="Z")
+    return z.out
+
+
+def test_aligned_key_never_produced_is_unrunnable(submitter):
+    """``W`` zips the two lists that ``E`` multiplies, so it never has the keys
+    ``(r, i, j)`` with ``i != j``: those ``Z`` elements are unrunnable and the run
+    ends"""
+    runner = runner_for(submitter, NeverProduced(x=[1, 2]))
+    unrunnable = _unrunnable_of(runner, "Z")
+    assert runner.done and runner.stuck() is None
+    keys = [(r, i, j) for r in range(2) for i in range(2) for j in range(2)]
+    assert sorted(unrunnable) == [k for k in keys if k[1] != k[2]]
+    assert sorted(_z(runner)) == [k for k in keys if k[1] == k[2]]
+
+
+@workflow.define
+def OtherOrder(x: list[int], q: list[int], s: list[int]):
+    a = workflow.add(L().split("x", x=x), name="A")
+    qq = workflow.add(Ident().split("x", x=q), name="Q")
+    ss = workflow.add(Ident().split("x", x=s), name="S")
+    b1 = workflow.add(Add3(x=qq.out, d=ss.out).split("y", y=a.out), name="B1")
+    b2 = workflow.add(Add3(x=ss.out, d=qq.out).split("y", y=a.out), name="B2")
+    c = workflow.add(Add(x=b1.out, d=b2.out).split(("_B1", "_B2")), name="C")
+    return c.out
+
+
+def test_zip_same_axes_other_order_stays_barrier(tmp_path, monkeypatch):
+    """Two operands holding the same axes in another order are zipped by position, as
+    today: the node stays a barrier"""
+    mode, jobs, values = _jobs(
+        OtherOrder(x=[1, 2], q=[1, 10], s=[100, 1000]), tmp_path / "p"
+    )
+    assert mode == "barrier"
+    _forced_barrier(monkeypatch, "C")
+    assert _jobs(OtherOrder(x=[1, 2], q=[1, 10], s=[100, 1000]), tmp_path / "b") == (
+        "barrier",
+        jobs,
+        values,
+    )
+
+
+SiblingProduct = _keyed(lambda b, e, **_: Add(x=b.out, d=e.out), "SiblingProduct")
+
+
+def test_default_product_unchanged(submitter):
+    """With no splitter two sibling element nodes multiply: 5 x 5 keys"""
+    runner = runner_for(submitter, SiblingProduct(r=DATA["ragged"]))
+    drain(runner)
+    assert runner.done and not runner.failed
+    keys = list(runner.exec_graph["Z"]._tasks)
+    expected = list(_elements(DATA["ragged"]))
+    assert keys == [kb + ke for kb in expected for ke in expected]
+
+
+@pytest.mark.parametrize(
+    "rows", [[3, 0], [0, 2], [11, 4, 0, 1], [5], [20, 10]], ids=str
+)
+def test_keyed_zip_keys_are_the_carriers(rows, submitter):
+    """Whatever the item counts, zero included, the zip has the carrier's keys"""
+    runner = runner_for(submitter, SiblingZip(r=rows))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert list(runner.exec_graph["Z"]._tasks) == list(runner.exec_graph["B"]._tasks)
+    assert list(runner.exec_graph["Z"]._tasks) == list(_elements(rows))
+
+
+OtherList = _keyed(
+    lambda b2, c2, **_: Add(x=b2.out, d=c2.out).split(("_B2", "_C2")),
+    "OtherList",
+    extra=lambda rec, **_: (
+        lambda t: {
+            "b2": workflow.add(Inc().split("x", x=t.a), name="B2"),
+            "c2": workflow.add(Inc().split("x", x=t.b), name="C2"),
+        }
+    )(workflow.add(TwoItems(r=rec.out), name="T")),
+)
+
+
+def test_unalignable_zip_is_a_typed_node_error(submitter):
+    """A zip whose operands do not nest (two lists of one record) is not a keyed zip:
+    on ragged data it is a ``PydraStateError`` of the node, with no job"""
+    runner = runner_for(submitter, OtherList(r=DATA["ragged"]))
+    drain(runner)
+    assert runner.done and runner.failed
+    z = runner.exec_graph["Z"]
+    assert z.mode == "barrier" and isinstance(z.errored[None], PydraStateError)
+    (entry,) = [e for e in runner.entries if e.job_name == "Z"]
+    assert entry.phase == "resolution" and entry.state_key is None
+
+
+@pytest.mark.parametrize("wf", [SiblingZip, ElemSide, ElemGather])
+def test_keyed_zip_any_worker(wf, any_worker, tmp_path):
+    """A keyed zip gives the same values on every worker"""
+    with Submitter(worker="debug", cache_root=tmp_path / "debug") as sub:
+        runner = runner_for(sub, wf(r=DATA["ragged"]))
+        drain(runner)
+        expected = outputs(runner)
+    assert run_wf(wf(r=DATA["ragged"]), any_worker, tmp_path / "any") == expected
