@@ -185,7 +185,8 @@ def read_payload(codec: JobCodec, payload: dict, store: ty.Any) -> "Job":
 def job_fields(job: "Job") -> dict[str, ty.Any]:
     """What a JSON codec carries of ``job`` beside its task, for `worker_job`: its name, record,
     checksum, absence triples, lookup context, element (``state_index``, ``state_key``),
-    workflow path, resources and ``rerun``; JSON throughout."""
+    workflow path (``workflow_path``, ``workflow_elements``), resources and ``rerun``; JSON
+    throughout."""
     return {
         "name": job.name,
         "record": job.record,
@@ -195,6 +196,7 @@ def job_fields(job: "Job") -> dict[str, ty.Any]:
         "state_index": job.state_index,
         "state_key": _lists(job.state_key),
         "workflow_path": list(job.workflow_path),
+        "workflow_elements": _lists(job.workflow_elements),
         "resources": None if job.resources is None else attrs.asdict(job.resources),
         "rerun": job.rerun,
     }
@@ -234,6 +236,7 @@ def worker_job(task: ty.Any, fields: ty.Mapping[str, ty.Any], store: ty.Any) -> 
         state_index=fields["state_index"],
         state_key=_tuples(fields["state_key"]),
         workflow_path=fields["workflow_path"],
+        workflow_elements=_tuples(fields["workflow_elements"]),
         resources=None if resources is None else ComputeResources(**resources),
         rerun=fields["rerun"],
     )
