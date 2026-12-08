@@ -29,8 +29,10 @@ __all__ = [
     "PAYLOADS",
     "PrivatePickle",
     "encode_payload",
+    "job_fields",
     "read_payload",
     "store_payload",
+    "worker_job",
     "write_payload",
 ]
 
@@ -178,3 +180,71 @@ def read_payload(codec: JobCodec, payload: dict, store: ty.Any) -> "Job":
             f"the payload of {payload.get('path', 'a ticket')} is not its digest's"
         )
     return codec.decode(data, store)
+
+
+def job_fields(job: "Job") -> dict[str, ty.Any]:
+    """What a JSON codec carries of ``job`` beside its task, for `worker_job`: its name, record,
+    checksum, absence triples, lookup context, element (``state_index``, ``state_key``),
+    workflow path, resources and ``rerun``; JSON throughout."""
+    return {
+        "name": job.name,
+        "record": job.record,
+        "checksum": job.checksum,
+        "absent": [list(t) for t in job.absent],
+        "context": job.context,
+        "state_index": job.state_index,
+        "state_key": _lists(job.state_key),
+        "workflow_path": list(job.workflow_path),
+        "resources": None if job.resources is None else attrs.asdict(job.resources),
+        "rerun": job.rerun,
+    }
+
+
+def worker_job(task: ty.Any, fields: ty.Mapping[str, ty.Any], store: ty.Any) -> "Job":
+    """The job `job_fields` gave ``fields`` for, of ``task``, attached to ``store`` on a worker
+    copy of a submitter (the process's resident set, the worker's providers): its record,
+    checksum, absence triples and context are those carried, never rebuilt.
+
+    Raises
+    ------
+    PayloadMismatch
+        The record and absence triples do not give the carried checksum.
+    """
+    from pydra.engine.absent import absence_suffix
+    from pydra.engine.job import Job
+    from pydra.engine.submitter import Submitter
+    from pydra.utils.identity import record_checksum
+    from pydra.utils.resources import ComputeResources
+
+    absent = [tuple(t) for t in fields["absent"]]
+    if record_checksum(fields["record"]) + absence_suffix(absent) != fields["checksum"]:
+        raise PayloadMismatch(
+            f"the record of {fields['name']!r} does not give its checksum"
+        )
+    submitter = Submitter(worker="debug", store=store)
+    submitter._worker_copy = True
+    resources = fields["resources"]
+    job = Job.carried(
+        task,
+        submitter,
+        fields["name"],
+        record=fields["record"],
+        checksum=fields["checksum"],
+        absent=absent,
+        state_index=fields["state_index"],
+        state_key=_tuples(fields["state_key"]),
+        workflow_path=fields["workflow_path"],
+        resources=None if resources is None else ComputeResources(**resources),
+        rerun=fields["rerun"],
+    )
+    job._context = fields["context"]
+    job._received = True
+    return job
+
+
+def _lists(value: ty.Any) -> ty.Any:
+    return [_lists(v) for v in value] if isinstance(value, tuple) else value
+
+
+def _tuples(value: ty.Any) -> ty.Any:
+    return tuple(_tuples(v) for v in value) if isinstance(value, list) else value
