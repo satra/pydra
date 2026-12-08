@@ -1768,27 +1768,49 @@ class Worker:
                 )
         return True
 
-    def _stored(self, entry: TicketJob) -> bool:
-        """Whether the store holds a committed result for the job (RFC 0005 section 5.5: a taker
-        looks the job up first)."""
-        job = None
-        with contextlib.suppress(Exception):
-            job = read_payload(self.codec, entry.payload, None)
+    def _serve_stored(
+        self,
+        claim: Claim,
+        entry: TicketJob,
+        attempt: ty.Callable[[], str | None],
+        job: "Job | None" = None,
+    ) -> bool:
+        """Settle ``entry`` ``done`` (served) if the store holds a result for its job (RFC 0005
+        section 5.5: a taker looks the job up first): the job (``job``, else its payload) is looked
+        up with ``outputs=()``, and the entry served is recorded as its commit (`record_served`)
+        under the attempt ``attempt()`` gives (None: nothing is written). False, with no attempt
+        taken, when the store holds no result or cannot be read."""
+        if job is None:
+            with contextlib.suppress(Exception):
+                job = read_payload(self.codec, entry.payload, None)
         if job is None or job.store is None or not job.store.finds:
             return False
         try:
-            found = job.store.find(job)
+            result = job.accept_found(job.store.find(job, outputs=()))
         except Exception:
             return False
-        return found.result is not None
+        if result is None:
+            return False
+        settle = attempt()
+        if settle is None:
+            return True
+        job.attempt, job._work_dir_memo = settle, None
+        try:
+            job.store.record_served(job, result)
+        except Exception as exc:
+            logger.warning("the serve of %s could not be recorded: %r", job.name, exc)
+            return False
+        claim.outcome(entry, settle, "done", served=True)
+        return True
 
     def _within_crash_budget(self, claim: Claim, entry: TicketJob) -> bool:
         crashes = self.pool.charges(*entry.key)["crashes"]
         if crashes < self.faults.crashes_charged:
             return True
         current = claim.current(entry)
-        if current is not None and self._stored(entry):
-            claim.outcome(entry, current[1]["attempt"], "done", served=True)
+        if current is not None and self._serve_stored(
+            claim, entry, lambda: _current_attempt(claim, entry)
+        ):
             return False
         if current is not None:
             claim.outcome(
@@ -2077,24 +2099,11 @@ class Worker:
         out of the batched call; a job to be rerun is always run."""
         left = []
         for entry, job in members:
-            if not job.rerun and self._found(job):
-                current = claim.current(entry)
-                if current is not None:
-                    claim.outcome(entry, current[1]["attempt"], "done", served=True)
-                continue
-            left.append((entry, job))
+            if job.rerun or not self._serve_stored(
+                claim, entry, lambda e=entry: _current_attempt(claim, e), job
+            ):
+                left.append((entry, job))
         return left
-
-    @staticmethod
-    def _found(job: "Job") -> bool:
-        """Whether the job's store serves a result for it that is not errored."""
-        if job.store is None or not job.store.finds:
-            return False
-        try:
-            result = job.store.find(job).result
-        except Exception:
-            return False
-        return result is not None and not result.errored
 
     def _invoke_batch(
         self,
@@ -2118,6 +2127,7 @@ class Worker:
             job._work_dir_memo = None
             job.chdir = False
             job.claim = claim.lease
+            job.served_outputs = () if self.settings.by_reference else None
             job.batched_element = None
             self._add_providers(job)
             job.pool_facts = self.pool_facts(
@@ -2217,6 +2227,7 @@ class Worker:
         job._work_dir_memo = None
         job.chdir = False
         job.claim = claim.lease
+        job.served_outputs = () if self.settings.by_reference else None
         self._add_providers(job)
         job.pool_facts = self.pool_facts(claim, entry, job, attempt, group)
         listed = [
@@ -2807,9 +2818,9 @@ class Worker:
             open_entries.append(entry)
         # a job the store holds settles done, uncharged, before anything is split or run again
         for entry in list(open_entries):
-            if self._stored(entry):
-                attempt = claim.takeover(entry, charged=False)
-                claim.outcome(entry, attempt, "done", served=True)
+            if self._serve_stored(
+                claim, entry, lambda e=entry: claim.takeover(e, charged=False)
+            ):
                 open_entries.remove(entry)
                 if entry in in_call:
                     in_call.remove(entry)
@@ -2845,10 +2856,9 @@ class Worker:
             return expired
         left = []
         for entry in expired:
-            if self._stored(entry):
-                attempt = claim.takeover(entry, charged=False)
-                claim.outcome(entry, attempt, "done", served=True)
-            else:
+            if not self._serve_stored(
+                claim, entry, lambda e=entry: claim.takeover(e, charged=False)
+            ):
                 left.append(entry)
         return left
 
@@ -2929,8 +2939,7 @@ class Worker:
         """A job whose attempt passed its deadline: under a fresh, uncharged ``takeover`` attempt,
         settle a result its call published, else type the timeout a resource fault."""
         attempt = claim.takeover(entry, charged=False)
-        if self._stored(entry):
-            claim.outcome(entry, attempt, "done", served=True)
+        if self._serve_stored(claim, entry, lambda: attempt):
             return
         fault = FaultRecord(
             "resource",
@@ -2940,6 +2949,12 @@ class Worker:
             reason="timeout",
         )
         self._resource(claim, [entry], fault, "call")
+
+
+def _current_attempt(claim: Claim, entry: TicketJob) -> str | None:
+    """The attempt of ``entry``'s current generation; None when it has none."""
+    current = claim.current(entry)
+    return None if current is None else current[1]["attempt"]
 
 
 def run_worker(
