@@ -501,6 +501,8 @@ class Worker:
         Reads each call's host and device peaks where they are cheap (`CallMeter`), over this
         worker's own processes.
     codec : JobCodec
+    store : ResultStore, optional
+        The store each decoded job is attached to; default the one ``settings.store`` names.
     token : str, optional
         The worker's token (32 hex digits), named by the substrate that started it so that its
         coordinator finds its ready mark; default a fresh one.
@@ -526,6 +528,7 @@ class Worker:
         device_memory: ty.Callable[[], int | None] | None = None,
         meter: CallMeter | None = None,
         codec: JobCodec | None = None,
+        store: ty.Any = None,
         token: str | None = None,
         share: int | None = None,
         clock: ty.Callable[[], float] = time.monotonic,
@@ -559,6 +562,9 @@ class Worker:
         self._load_s: dict[str, float] = {}
         self._hardware: HardwareClass | None = None
         self.codec = codec or PrivatePickle()
+        if store is None and settings.store is not None:
+            store = read_payload(PrivatePickle(), settings.store, None)
+        self.store = store
         self.calibration: DirectoryCalibration | None = DirectoryCalibration(
             self.root / "calibration"
         )
@@ -1343,7 +1349,7 @@ class Worker:
         from pydra.engine.portable.errors import EntryNotTrusted
 
         try:
-            return read_payload(self.codec, entry.payload, None)
+            return read_payload(self.codec, entry.payload, self.store)
         except Exception as exc:
             logger.error("the payload of %s is unreadable: %r", entry.checksum, exc)
             fault = fault_of(exc, "pool", self.classify)
@@ -1804,7 +1810,7 @@ class Worker:
         """
         if job is None:
             with contextlib.suppress(Exception):
-                job = read_payload(self.codec, entry.payload, None)
+                job = read_payload(self.codec, entry.payload, self.store)
         if job is None or job.store is None or not job.store.finds:
             return Served.MISS
         try:

@@ -1911,6 +1911,66 @@ def test_a_by_reference_worker_serves_a_lone_job_reading_no_output(
     assert reads == [frozenset()]
 
 
+class _EchoJson:
+    """A JSON codec of `Echo` jobs: the task's input and `job_fields`, no pickle."""
+
+    name = "echo-json@1"
+
+    def encode(self, job):
+        from pydra.workers.pool.codec import job_fields
+
+        data = {"x": job.task.x, "fields": job_fields(job)}
+        return json.dumps(data).encode(), "application/json"
+
+    def decode(self, data, store):
+        import _pydra_warm_pool_tasks as tasks
+
+        from pydra.workers.pool.codec import worker_job
+
+        data = json.loads(data)
+        return worker_job(tasks.Echo(x=data["x"]), data["fields"], store)
+
+
+def test_a_json_codec_job_commits_to_the_pools_store(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A worker decodes a JSON codec's job onto the pool's store, so it runs and commits there and
+    nothing is written to the default store of the worker's user."""
+    from pydra.utils.general import CACHE_ROOT_ENV_VAR, default_store_root
+    from pydra.workers.pool.substrate import ExternalSubstrate
+    from pydra.workers.pool.worker import Worker
+
+    monkeypatch.setenv(CACHE_ROOT_ENV_VAR, str(tmp_path / "user-cache"))
+    sub = _submitter(tmp_path)
+    cls = _class(quantum_jobs=1)
+    codec = _EchoJson()
+    pool = _warm(
+        tmp_path, pools, sub, [cls], substrate=ExternalSubstrate(), codec=codec
+    )
+    worker = Worker(
+        pool.root,
+        cls,
+        settings=pool.settings,
+        codec=codec,
+        device_memory=lambda: None,
+    )
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    reported = []
+    job = Job(task=tasks.Echo(x=4), submitter=sub, name="echo")
+    try:
+        pool.bind(lambda job, outcome: reported.append(outcome))
+        pool.submit([job])
+        _wait(lambda: reported, "the outcome")
+    finally:
+        worker.stop.set()
+        thread.join(BOUND)
+    [outcome] = reported
+    assert not isinstance(outcome, (Failed, NotRun)), outcome
+    assert sub.store.find(job).result.outputs.out == 4
+    assert not default_store_root().exists()
+
+
 def test_by_reference_is_the_pools_alone(tmp_path, pools):
     """``PoolSettings.by_reference`` is written by `WarmPool` from its own ``by_reference``: given
     in the settings to a pool made without it, it is refused."""
