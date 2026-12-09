@@ -42,7 +42,7 @@ from pydra.engine.state import (
     rpn_terms,
     scalar_operands,
 )
-from pydra.utils.general import attrs_values, ensure_list
+from pydra.utils.general import ensure_list
 from pydra.utils.typing import StateArray
 
 if ty.TYPE_CHECKING:
@@ -330,6 +330,37 @@ def keyed_zips(
     return flat(rewrite(stack[0])), aligned
 
 
+def _unpaired_entries(
+    ex: "NodeExecution", rpn: list[str], partial: bool
+) -> PydraStateError | None:
+    """The error of a zip of upstream states that a lazy field inside an input's value
+    reads, when no operand holds every axis of the others (see :func:`_carrier`), or
+    when the node is not ``partial`` and they do not all hold the same axes"""
+    read = {
+        lf._node.name
+        for _, lf in ex.node.entries.values()
+        if isinstance(lf, LazyOutField)
+    }
+    for group in _zipped(rpn):
+        terms = [
+            t for t in group if t.startswith("_") and t[1:] in ex.state.other_states
+        ]
+        if len(terms) < len(group) or not read.intersection(t[1:] for t in terms):
+            continue
+        axes = {t: operand_axes(ex, t[1:]) for t in terms}
+        if _carrier(axes) is None:
+            return PydraStateError(
+                f"Node {ex.name!r} pairs the upstream nodes {sorted(terms)} that its "
+                "input values read by state key, but none holds every axis of the others"
+            )
+        if not partial and len({frozenset(a.values()) for a in axes.values()}) > 1:
+            return PydraStateError(
+                f"Node {ex.name!r} reads one of the upstream nodes {sorted(terms)} at a "
+                "projection of another's elements, which only a partial node can"
+            )
+    return None
+
+
 def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     """Classify a node whose upstream nodes have started.
 
@@ -359,6 +390,8 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         for t in prev_terms
         if t[1:] not in inner_sources and graph.node(t[1:])._classify() == "partial"
     ]
+    if (error := _unpaired_entries(ex, rpn, bool(inner or partial_prevs))) is not None:
+        return "error", error
     if not inner and not partial_prevs:
         if state.aligned:
             return "error", PydraStateError(
@@ -398,7 +431,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     # (5) a non-split input read from an inner source, or from a stateful upstream
     # node that the splitter does not reach through a prev-state term
     reduced_terms = set(rpn_terms(spec.rpn))
-    for name, value in attrs_values(ex.node._task).items():
+    for name, value in ex.node.lazy_inputs:
         if not isinstance(value, LazyOutField) or f"{ex.name}.{name}" in inner:
             continue
         source = graph.node(value._node.name)
