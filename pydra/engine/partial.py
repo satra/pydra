@@ -33,9 +33,12 @@ from pydra.engine.lazy import LazyField, LazyOutField
 from pydra.engine.progress import UNSET, changed
 from pydra.engine.state import (
     Entry,
+    Grouping,
     PydraStateError,
     check_scalar_lineage,
     compatible,
+    grouping_length_error,
+    inner_grouping_error,
     expand_rpn,
     flatten,
     is_sequence,
@@ -148,6 +151,9 @@ class _Spec:
     aligned : dict
         Each upstream node a keyed zip aligns, mapped to the element path holding each
         of its final-key axes (in the order of ``source_paths``)
+    groupings : dict
+        Each group path of a grouping combiner, mapped to the path it groups and its
+        `Grouping`
     """
 
     def __init__(self):
@@ -163,6 +169,28 @@ class _Spec:
         self.prev_fields: dict[str, list[str]] = {}
         self.group_by_block = False
         self.aligned: dict[str, list[tuple]] = {}
+        self.groupings: dict[tuple, tuple[tuple, Grouping]] = {}
+
+    def with_groups(self, fields: dict) -> dict:
+        """``fields`` with the coordinate of each group path whose grouped path it
+        fixes"""
+        for path, (source, grouping) in self.groupings.items():
+            if source in fields and path not in fields:
+                fields[path] = grouping.position(fields[source])
+        return fields
+
+    def member_assignments(self, assignment: dict) -> list[dict]:
+        """``assignment`` with each group path replaced by its grouped path, once per
+        member of the group"""
+        found = [assignment]
+        for path, (source, grouping) in self.groupings.items():
+            if path in assignment:
+                found = [
+                    {**{p: c for p, c in a.items() if p != path}, source: m}
+                    for a in found
+                    for m in grouping.members(a[path])
+                ]
+        return found
 
 
 # ----------------------------------------------------------------------------------
@@ -556,11 +584,8 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
                 units.append((prefix + j, [prefix + s for s in srcs]))
     combiner = list(state.combiner or [])
     if combiner:
-        if state.group_by:
-            return "error", PydraStateError(
-                f"Node {ex.name!r} groups {sorted(state.group_by)}, which a node "
-                "expanded per element cannot yet: gather its elements first"
-            )
+        if inner_grouped := sorted(set(state.group_by) & set(inner)):
+            return "error", inner_grouping_error(ex.name, inner_grouped)
         keep = {
             u
             for u in spec.linked
@@ -579,7 +604,18 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         for name in combiner:
             if len({p for p in every if p[-1] == name}) != 1:
                 return barrier()
-        spec.group_paths = [p for p in candidates if p[-1] not in combiner]
+        for p in candidates:
+            if grouping := state.group_by.get(p[-1]):
+                if len(p) > 1 and axis(ex, p[0][1:], p[1:]) != p[-1]:
+                    return "error", inner_grouping_error(ex.name, [p[-1]])
+                if (n := _axis_size(ex, p)) != len(grouping.positions):
+                    return "error", grouping_length_error(ex.name, grouping, n)
+                spec.groupings[p[:-1] + (grouping.axis,)] = (p, grouping)
+        spec.group_paths = [
+            p[:-1] + (state.grouped[p[-1]],) if p[-1] in state.grouped else p
+            for p in candidates
+            if p[-1] not in combiner or p[-1] in state.grouped
+        ]
         removed = {p for p in every if p[-1] in combiner}
         final_units = []
         for j, srcs in units:
@@ -610,6 +646,28 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
             f for f in state.other_states[u][1] if f"{ex.name}.{f}" not in inner
         ]
     return "partial", PartialExpansion(ex, spec)
+
+
+def _static_items(ex: "NodeExecution", term: str) -> list:
+    """The items of the node's own static split input ``term``"""
+    value = ex.node.state_values[term]
+    if isinstance(value, LazyField):
+        value = value._get_value(workflow=ex.workflow, graph=ex.graph)
+    ndim = (ex.state.container_ndim or {}).get(term, 1)
+    return list(flatten(ensure_list(value), max_depth=ndim))
+
+
+def _axis_size(ex: "NodeExecution", path: tuple) -> int:
+    """The number of elements of the static axis a path of ``ex`` ends in"""
+    field = path[-1]
+    if grouping := ex.state.groupings.get(field):
+        return grouping.count
+    if len(path) == 1:
+        return len(_static_items(ex, field))
+    owner = ex.graph.node(path[-2][1:])
+    if owner.is_partial:
+        return len(owner._partial.static_entries[field])
+    return sum(owner.state._split_shape(field)[1])
 
 
 # ----------------------------------------------------------------------------------
@@ -733,17 +791,17 @@ class PartialExpansion:
                     continue
                 source = self.graph.node(name)
                 self.static_entries[term] = [
-                    Entry({(term, n): c for n, c in ind.items()}, {}, {name: g})
+                    Entry(
+                        spec.with_groups({(term, n): c for n, c in ind.items()}),
+                        {},
+                        {name: g},
+                    )
                     for g, ind in enumerate(source.state.states_ind_final)
                 ]
             else:
-                value = ex.node.state_values[term]
-                if isinstance(value, LazyField):
-                    value = value._get_value(workflow=ex.workflow, graph=self.graph)
-                ndim = (ex.state.container_ndim or {}).get(term, 1)
-                items = list(flatten(ensure_list(value), max_depth=ndim))
                 self.static_entries[term] = [
-                    Entry({(term,): i}, {term: v}, {}) for i, v in enumerate(items)
+                    Entry(spec.with_groups({(term,): i}), {term: v}, {})
+                    for i, v in enumerate(_static_items(ex, term))
                 ]
         self.register()
 
@@ -827,7 +885,7 @@ class PartialExpansion:
                 for name, source, key in zip(spec.sources, sources, combo):
                     for p, c in source._final_fields(key).items():
                         fields[("_" + name,) + p] = c
-                self._add_pending(combo, _BlockState(fields))
+                self._add_pending(combo, _BlockState(spec.with_groups(fields)))
                 self.version += 1
         for i in range(len(sources)):
             self._seen_keys[i].extend(new_keys[i])
@@ -836,7 +894,9 @@ class PartialExpansion:
                 if (name, ident) in self.inherited:
                     continue
                 self.inherited.add((name, ident))
-                prefixed = {("_" + name,) + p: c for p, c in fields.items()}
+                prefixed = spec.with_groups(
+                    {("_" + name,) + p: c for p, c in fields.items()}
+                )
                 # a block whose fields all lie on paths the source combines away fixes
                 # no final key: the readers of the groups it fails report them, so it
                 # is not an element of its own (it still keeps groups from sealing)
@@ -849,7 +909,9 @@ class PartialExpansion:
                 if (name, ident) in self.inherited:
                     continue
                 self.inherited.add((name, ident))
-                prefixed = {("_" + name,) + p: c for p, c in fields.items()}
+                prefixed = spec.with_groups(
+                    {("_" + name,) + p: c for p, c in fields.items()}
+                )
                 self.absent.append((("from", name, ident), prefixed, record))
                 self.version += 1
                 if self.spec.group_paths is not None:
@@ -928,12 +990,14 @@ class PartialExpansion:
 
     @staticmethod
     def _fixes_final_key(source: "NodeExecution", fields: dict) -> bool:
-        """Whether a failed block of ``source`` fixes a coordinate of its final keys, or
-        the source has a single final key (combined whole), which then never appears"""
+        """Whether a failed block of ``source`` fixes a coordinate of its final keys
+        other than a group (whose reader reports it), or the source has a single final
+        key (combined whole), which then never appears"""
         final = source._partial.spec.final_paths if source.is_partial else None
         if not final:
             return True
-        return any(p in fields for p in final)
+        groups = source._partial.spec.groupings
+        return any(p in fields and p not in groups for p in final)
 
     def _changed(self, name: str) -> "set | None":
         """The final keys of inner source ``name`` whose status may have changed since
@@ -1222,11 +1286,12 @@ class PartialExpansion:
             )
             if self._pending_index.matching(paths, assignment, self.pending):
                 return True
-        for source in self.sources():
-            prefix = "_" + source.name
-            sub = {p[1:]: c for p, c in assignment.items() if p[0] == prefix}
-            if source._may_produce(sub) or source._has_open_group(sub):
-                return True
+        for member in self.spec.member_assignments(assignment):
+            for source in self.sources():
+                prefix = "_" + source.name
+                sub = {p[1:]: c for p, c in member.items() if p[0] == prefix}
+                if source._may_produce(sub) or source._has_open_group(sub):
+                    return True
         return False
 
     def has_open_group(self, assignment: dict) -> bool:
