@@ -462,13 +462,19 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
             )
         return "static", None
 
-    def barrier() -> tuple[str, ty.Any]:
-        """A node pairing upstream states with a field is never a barrier, which would
-        drop the pairing"""
+    def barrier(fix: str = "") -> tuple[str, ty.Any]:
+        """A node pairing upstream states with a field, or grouping with ``by=``, is
+        never a barrier, which would drop the pairing or the groups; ``fix`` ends the
+        error"""
         if state.aligned:
             return "error", PydraStateError(
                 f"Node {ex.name!r} pairs upstream states {state.aligned} with a field "
-                "in a splitter that cannot be expanded per element"
+                "in a splitter that cannot be expanded per element" + fix
+            )
+        if state.group_by:
+            return "error", PydraStateError(
+                f"Node {ex.name!r} groups {sorted(state.group_by)} with by= in a "
+                "splitter that cannot be expanded per element" + fix
             )
         return "barrier", None
 
@@ -637,7 +643,10 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
                         f"input {j[-1]!r}: combining the block axis without its "
                         "inner input has no element order"
                     )
-                return barrier()
+                return barrier(
+                    f": it keeps {j[-1]!r}, an element axis of a combined record; "
+                    "gather its elements first"
+                )
             final_units.append((j, srcs))
         spec.units = final_units
         spec.final_paths = spec.group_paths

@@ -2419,6 +2419,32 @@ def test_group_by_inner_axis_is_a_node_error(wf, x, submitter):
     assert g.mode == "error" and isinstance(g.errored[None], PydraStateError)
 
 
+def _group_keeping_elements(by):
+    """records -> their elements -> a node keeping each element, grouped by record"""
+
+    def build(x: list[int]):
+        a = workflow.add(L().split("x", x=x), name="A")
+        b = workflow.add(Inc().split("x", x=a.out), name="B")
+        g = workflow.add(Ident(x=b.out).combine("A.x", by={"A.x": by}), name="G")
+        return g.out
+
+    build.__name__ = "GroupKeepingElements"
+    return workflow.define(build)
+
+
+@pytest.mark.parametrize("by", [BY, [0, 1, 2, 3]], ids=["two", "identity"])
+def test_group_by_keeping_a_records_elements_is_a_node_error(by, submitter):
+    """``by`` on the record axis of a node that keeps each record's elements is refused,
+    not run as a barrier"""
+    runner = runner_for(submitter, _group_keeping_elements(by)(x=X4))
+    drain(runner)
+    assert runner.done and runner.failed
+    g = runner.exec_graph["G"]
+    assert g.mode == "error" and not g._tasks
+    assert "gather its elements first" in str(g.errored[None])
+    assert isinstance(g.errored[None], PydraStateError)
+
+
 @python.define
 def PairNested(a: list[list[int]], b: list[list[int]]) -> str:
     return f"{a}|{b}"
