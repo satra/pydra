@@ -179,6 +179,15 @@ class _Spec:
                 fields[path] = grouping.position(fields[source])
         return fields
 
+    def failed_group(self, fields: dict) -> tuple | None:
+        """The group that a failed block fixing ``fields`` fails, when it fixes a group
+        path of a grouping and every other group path; else None"""
+        if not any(p in fields for p in self.groupings):
+            return None
+        if not all(p in fields for p in self.group_paths):
+            return None
+        return tuple(fields[p] for p in self.group_paths)
+
     def member_assignments(self, assignment: dict) -> list[dict]:
         """``assignment`` with each group path replaced by its grouped path, once per
         member of the group"""
@@ -848,8 +857,16 @@ class PartialExpansion:
                 if not waiting:
                     del self._waiting[item]
         if status in ("failed", "errored"):
-            self.failed.append((("block", bkey), block.fields))
+            self._add_failed(("block", bkey), block.fields)
         self.version += 1
+
+    def _add_failed(self, ident: ty.Any, fields: dict) -> None:
+        """Record a failed block, and the group it fails (see `_Spec.failed_group`),
+        which then exists although no member registers it"""
+        self.failed.append((ident, fields))
+        group = self.spec.failed_group(fields)
+        if group is not None:
+            self._add_group(group)
 
     def register(self) -> None:
         """Register a block for each new combination of source keys, and a failed
@@ -903,7 +920,7 @@ class PartialExpansion:
                 if self._fixes_final_key(source, fields):
                     block = Block(name, ident[1:], tuple(prefixed.items()))
                     ex.unrunnable[block] = [source]
-                self.failed.append((("from", name, ident), prefixed))
+                self._add_failed(("from", name, ident), prefixed)
                 self.version += 1
             for ident, fields, record in source._absent_substates():
                 if (name, ident) in self.inherited:
@@ -991,13 +1008,14 @@ class PartialExpansion:
     @staticmethod
     def _fixes_final_key(source: "NodeExecution", fields: dict) -> bool:
         """Whether a failed block of ``source`` fixes a coordinate of its final keys
-        other than a group (whose reader reports it), or the source has a single final
-        key (combined whole), which then never appears"""
+        other than a group it fails (see `_Spec.failed_group`), whose reader reports
+        it, or the source has a single final key (combined whole), which then never
+        appears"""
         final = source._partial.spec.final_paths if source.is_partial else None
         if not final:
             return True
-        groups = source._partial.spec.groupings
-        return any(p in fields and p not in groups for p in final)
+        spec = source._partial.spec
+        return any(p in fields for p in final) and spec.failed_group(fields) is None
 
     def _changed(self, name: str) -> "set | None":
         """The final keys of inner source ``name`` whose status may have changed since

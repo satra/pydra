@@ -2285,6 +2285,29 @@ def test_partial_group_failed_element_and_failed_block(failing, submitter):
     assert _ran(runner, "J") == {(1,): 9 + 21}
 
 
+SOLE = [0, 1, 0, 0]  # record 1, which fails, is group 1's only member
+
+
+def test_static_group_of_one_failed_record_is_unrunnable(submitter):
+    runner = runner_for(submitter, _over(TitleFailB, Join, SOLE)(rows=ROWS))
+    assert _unrunnable_of(runner, "j") == [1]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "j") == {0: "t:a+t:c+t:d"}
+
+
+@pytest.mark.parametrize("gather_on_split", [False, True], ids=["below", "on-split"])
+def test_partial_group_of_one_failed_block_is_unrunnable(gather_on_split, submitter):
+    """record 1's block fails at ``A``: its group, which no other record fills, is
+    reported by its reader"""
+    wf = _per_record_gather(
+        SOLE, rows_task=FailOn2, gather_on_split=gather_on_split, reader=SumNested
+    )
+    runner = runner_for(submitter, wf(x=X4))
+    assert _unrunnable_of(runner, "J") == [(1,)]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "J") == {(0,): 9 + 21 + 27}
+
+
 @python.define
 def LAbsent(x: int) -> list[int]:
     if x in (1, 3, 4):
