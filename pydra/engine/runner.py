@@ -25,7 +25,7 @@ from pydra.engine.progress import (
     tracked,
 )
 from pydra.utils.general import attrs_values
-from pydra.engine.lazy import LazyField, LazyOutField
+from pydra.engine.lazy import DROP, LazyField, LazyOutField, substitute_lazy
 from pathlib import Path
 from pydra.engine.job import ElementPath, Job
 from pydra.engine.resident import UnregisteredProvider
@@ -852,7 +852,7 @@ class NodeExecution(ty.Generic[TaskType]):
             # the task keeps its static inputs and its static split values; its data
             # inputs and the split values taken from an upstream output, which are never
             # read, hold the Absent it completes with
-            values = dict.fromkeys(data, absent)
+            values = dict.fromkeys([*data, *self.node.nested_reads], absent)
             if index is not None:
                 if self.is_partial:
                     vals = self._partial.vals[index]
@@ -872,6 +872,24 @@ class NodeExecution(ty.Generic[TaskType]):
             return task, (absent, identity, how), []
         resolved = {}
         combined = set()
+        accepted = []
+        fields = {f.name: f for f in get_fields(self.node._task)}
+        for name, found in self.node.nested_reads.items():
+            mode, got = fields[name].absent or "propagate", {}
+            for position, lf in found:
+                value = lf._get_value(workflow=self.workflow, graph=self.graph)
+                if isinstance(value, Absent) and mode == "propagate":
+                    reads[name] = (lf, None)
+                    resolved[name] = value  # propagated as a whole value in step 2
+                    break
+                if isinstance(value, Absent):
+                    accepted.append((name, position, value.cause))
+                    value = {"drop": DROP, "fill": fields[name].fill}.get(mode, value)
+                got[id(lf)] = value
+            else:
+                resolved[name] = substitute_lazy(
+                    self.node._task[name], lambda lf: got[id(lf)]
+                )
         with resolving():
             if index is not None:
                 if self.is_partial:
@@ -891,7 +909,7 @@ class NodeExecution(ty.Generic[TaskType]):
             task = attrs.evolve(self.node._task, **resolved)
         propagated = None
         # step 2, propagation of Absent inputs
-        accepted, replaced = [], {}
+        replaced = {}
         modes = {}
         for field in get_fields(task):
             value = getattr(task, field.name)
@@ -987,7 +1005,11 @@ class NodeExecution(ty.Generic[TaskType]):
             node has no state
         """
         upstream = []
-        for _, value, state_index in self._lazy_reads(index):
+        reads = [
+            (value, state_index) for _, value, state_index in self._lazy_reads(index)
+        ]
+        reads += [(lf, None) for f in self.node.nested_reads.values() for _, lf in f]
+        for value, state_index in reads:
             if isinstance(value, LazyOutField):
                 node = self.graph.node(value._node.name)
                 upstream.append((node, node._read_indices(state_index)))
@@ -2642,7 +2664,9 @@ class GraphRunner:
             inputs_ind = node.state.inputs_ind[index] if index is not None else {}
             inner = {}
         found: dict[str, list[tuple[Job, ty.Any]]] = {}
-        for name, value in attrs_values(node.node._task).items():
+        reads = list(attrs_values(node.node._task).items())
+        reads += [(n, lf) for n, f in node.node.nested_reads.items() for _, lf in f]
+        for name, value in reads:
             if not isinstance(value, LazyOutField):
                 continue
             up: NodeExecution = frame.graph.node(value._node.name)
@@ -2654,9 +2678,9 @@ class GraphRunner:
             else:
                 indices = up._read_indices(inputs_ind.get(state_key))
             whole = isinstance(indices, range) or indices is ALL
-            found[name] = [
+            found.setdefault(name, []).extend(
                 (up.job(i), None if whole else i) for i in up._read_elements(indices)
-            ]
+            )
         return found
 
     def plan(self, executors: "ty.Mapping[str, ty.Any] | None" = None) -> "Plan":

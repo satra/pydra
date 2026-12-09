@@ -356,9 +356,13 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
         # TODO: create connection is run twice
         for node in nodes:
             other_states = {}
-            gates = node.gates if isinstance(node, Node) else node.node.gates
+            spec = node if isinstance(node, Node) else node.node
             reads = [(f.name, node._task[f.name]) for f in get_fields(node._task)]
-            for name, lf in reads + list(gates.items()):
+            # a nested read's node is never split (Node refuses it), so it adds no state
+            nested = [
+                (n, lf) for n, found in spec.nested_reads.items() for _, lf in found
+            ]
+            for name, lf in reads + list(spec.gates.items()) + nested:
                 if isinstance(lf, LazyOutField):
                     # adding an edge to the graph if job id expecting output from a different job
 

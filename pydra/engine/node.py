@@ -49,9 +49,13 @@ class Node(ty.Generic[OutputType]):
         init=False, default=None, eq=False, hash=False, repr=False
     )
     _state: State | None = attrs.field(init=False, default=NOT_SET)
+    _nested_reads: dict[str, list[tuple[int, "lazy.LazyField"]]] = attrs.field(
+        init=False, factory=dict, eq=False, repr=False
+    )
 
     def __attrs_post_init__(self):
         self._set_state()
+        self._set_nested_reads()
 
     class Inputs:
         """A class to wrap the inputs of a node and control access to them so lazy fields
@@ -86,6 +90,7 @@ class Node(ty.Generic[OutputType]):
                         f"state"
                     )
                     self._node._set_state()
+            self._node._set_nested_reads()
 
     @property
     def inputs(self) -> Inputs:
@@ -116,6 +121,43 @@ class Node(ty.Generic[OutputType]):
             for name, value in (("_when", self._when), ("_unless", self._unless))
             if value is not None
         }
+
+    @property
+    def nested_reads(self) -> dict[str, list[tuple[int, "lazy.LazyField"]]]:
+        """The lazy fields inside the list, tuple and dict values of the node's inputs,
+        by input name, each with its leaf position (see
+        :func:`~pydra.engine.lazy.nested_lazy_fields`)"""
+        return self._nested_reads
+
+    def _set_nested_reads(self) -> None:
+        """Find the lazy fields inside the node's input values, refusing (with
+        ``LazyContainerError``) one inside a split field or reading a node whose output
+        is split"""
+        reads = {}
+        for name, value in self.input_values:
+            split = self._state and f"{self.name}.{name}" in self._state.splitter_rpn
+            if split and not is_lazy(value):
+                value = list(value)  # the split values, held in a StateArray
+            if not (found := lazy.nested_lazy_fields(value)):
+                continue
+            if split:
+                raise lazy.LazyContainerError(
+                    f"{self.name}.{name} is split over a value holding lazy fields; "
+                    "split over a lazy field itself instead"
+                )
+            for _, lf in found:
+                if (
+                    isinstance(lf, lazy.LazyOutField)
+                    and lf._node.state
+                    and lf._node.state.splitter_rpn_final
+                ):
+                    raise lazy.LazyContainerError(
+                        f"{self.name}.{name} holds {lf!r}, whose node is split; inside a "
+                        "container a lazy field may only read an unsplit or fully "
+                        "combined node"
+                    )
+            reads[name] = found
+        self._nested_reads = reads
 
     @property
     def state_values(self) -> dict[str, ty.Any]:
