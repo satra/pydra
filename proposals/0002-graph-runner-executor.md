@@ -1409,19 +1409,23 @@ combine outer (§2.3(b)): with `n` records a node reading two such gates has `n�
 `State`'s rule for two upstream states, not a fault.
 
 **A diamond over one split (G-31).** A node that reads a split node and readers that only inherit
-its state (no splitter or combiner of their own) has one element per element of that node, whether
-the node is a root split, a reader of one, a scalar zip such as `("_A", "_B")`, or a zip outer a
-split such as `[("_A", "_B"), "_S"]`. The inheriting readers are dropped from the node's previous
-states and their fields are read at the split node's element. Before, this held for a root split
+its state, directly or through a chain of nodes with no splitter or combiner of their own, has one
+element per element of that node, whether the node is a root split, a reader of one, a scalar zip
+such as `("_A", "_B")`, or a zip outer a split such as `[("_A", "_B"), "_S"]`. The inheriting
+readers are dropped from the node's previous states and their fields are read at the split node's
+element.
+
+**An upstream read beside a descendant that holds it.** A node that reads an upstream `X` directly
+and through a descendant `Y` whose state keeps every axis of `X` (`M(P, A, B)` with `P` outer or
+zipped over `A` and `B`; `M(S, G)` with `G` splitting `["_S", "b"]`; `M(P, S)` with `S` an outer
+term of `P`) has `Y`'s elements, and reads `X` at the projection of each: the element of `X` whose
+state keys equal those of `Y`'s element (`State.projected`). An upstream whose axes `Y` combined
+away is not held by `Y`, and the two combine outer. Before, this held for a root split
 only: a diamond over any other split node gave the outer product of the readers' states, and a
 merge reading a split gate node and its branches raised `TypeError` in `State._remove_repeated`
 when the execution graph re-completed its previous states. A previous-state splitter that is a
 tuple, a list holding a tuple, or a nested mix is completed and deduplicated term by term.
 
-**A member read beside its zip is refused.** A node that reads a state directly and also through a
-node whose state zips it (`M` reading `A.out` and `P.out`, where `P` splits `("_A", "_B")`) raises
-`PydraStateError` naming both. Read the member through the zipped node, or zip it with that node in
-the reader's splitter (`.split(("_P", "_A"))`).
 
 **`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
 
@@ -1443,6 +1447,8 @@ In a route, case `k > 0` of every record that takes an earlier case is the first
 
 A diamond over a split node that is not a root (G-31) now has `n` elements where it had the outer
 product of its readers' states (`n³` for a split node and two readers), so its element count and
-its job checksums change. The old outer product was a silent wrong result, corrected as #1139
-corrected one: the checksums change because the elements were wrong. A node that read a zip member
-both directly and through the zip, and so ran as an outer product, is now refused.
+its job checksums change. A node that reads a zip member both directly and through the zip had the
+outer product too, and now has the zip's elements. The old outer products were silent wrong
+results, corrected as #1139 corrected one: the checksums change because the elements were wrong.
+Shapes that read an upstream beside a descendant holding it, or a root-split diamond, raised at
+execution before, and now build.
