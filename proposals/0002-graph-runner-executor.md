@@ -1406,10 +1406,22 @@ gate decides, the producer completes `not-routed` without running, and its gate 
 from nodes whose states are zipped: every case and the merge then have one element per record.
 Gates read from separate nodes that each inherit the split are different upstream states, which
 combine outer (§2.3(b)): with `n` records a node reading two such gates has `n²` elements. That is
-`State`'s rule for two upstream states, not a fault. Building a route whose merge reads both a split
-node and its readers (a diamond over one split) raised `TypeError` in `State._remove_repeated` when
-the execution graph re-completed the merge's previous states; G-31 keeps that re-completion one flat
-outer product, so the readers that repeat the split node's history are removed as at construction.
+`State`'s rule for two upstream states, not a fault.
+
+**A diamond over one split (G-31).** A node that reads a split node and readers that only inherit
+its state (no splitter or combiner of their own) has one element per element of that node, whether
+the node is a root split, a reader of one, a scalar zip such as `("_A", "_B")`, or a zip outer a
+split such as `[("_A", "_B"), "_S"]`. The inheriting readers are dropped from the node's previous
+states and their fields are read at the split node's element. Before, this held for a root split
+only: a diamond over any other split node gave the outer product of the readers' states, and a
+merge reading a split gate node and its branches raised `TypeError` in `State._remove_repeated`
+when the execution graph re-completed its previous states. A previous-state splitter that is a
+tuple, a list holding a tuple, or a nested mix is completed and deduplicated term by term.
+
+**A member read beside its zip is refused.** A node that reads a state directly and also through a
+node whose state zips it (`M` reading `A.out` and `P.out`, where `P` splits `("_A", "_B")`) raises
+`PydraStateError` naming both. Read the member through the zipped node, or zip it with that node in
+the reader's splitter (`.split(("_P", "_A"))`).
 
 **`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
 
@@ -1428,3 +1440,9 @@ combinations, as `unless` is now read first:
 | `Absent` | `Absent` | absent, `_when` | absent, `_unless` |
 
 In a route, case `k > 0` of every record that takes an earlier case is the first row.
+
+A diamond over a split node that is not a root (G-31) now has `n` elements where it had the outer
+product of its readers' states (`n³` for a split node and two readers), so its element count and
+its job checksums change. The old outer product was a silent wrong result, corrected as #1139
+corrected one: the checksums change because the elements were wrong. A node that read a zip member
+both directly and through the zip, and so ran as an outer product, is now refused.
