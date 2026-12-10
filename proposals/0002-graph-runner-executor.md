@@ -1383,7 +1383,7 @@ the lineage rule, one `State` constructor for a node and a top-level task, and a
 
 **The rule (§2.3(b), §2.3(c)).** Walk the gates in case order. The first gate that is not `False`
 decides: `True` runs that case; an `Absent` makes the result that `Absent`, its cause and source
-kept; gates after the deciding one are not consulted. If every gate is `False`, the result is
+kept; gates after the deciding one are waited for but not read. If every gate is `False`, the result is
 `Absent("not-routed")`. Before this revision the gate step and `select(n)` disagreed: the gate step
 propagated an `Absent` gate, while `select(n)` skipped it as if `False` and could return a later
 case's value or `not-routed`.
@@ -1396,11 +1396,35 @@ hid a true earlier gate. A route of `n` cases gates case `k` with `when=<gate k>
 `unless=[<gate 0>, …, <gate k-1>]`, and merges with `select(n)` on the same gates; each case and the
 merge then agree on every input, an `Absent` gate included.
 
+**Later gates are inputs.** Every gate is an edge of the graph: an element, and the `select(n)`
+job, is released only when every gate's producer has finished, and a failed producer makes it
+unrunnable even when an earlier gate decides. A producer of a costly later gate is therefore gated
+on the earlier ones, `workflow.add(Gate_k(...), unless=[<gate 0>, …, <gate k-1>])`: when an earlier
+gate decides, the producer completes `not-routed` without running, and its gate is never read.
+
+**Routes over a split.** A route per record reads its gates from one node that holds the split, or
+from nodes whose states are zipped: every case and the merge then have one element per record.
+Gates read from separate nodes that each inherit the split are different upstream states, which
+combine outer (§2.3(b)): with `n` records a node reading two such gates has `n²` elements. That is
+`State`'s rule for two upstream states, not a fault. Building a route whose merge reads both a split
+node and its readers (a diamond over one split) raised `TypeError` in `State._remove_repeated` when
+the execution graph re-completed the merge's previous states; G-31 keeps that re-completion one flat
+outer product, so the readers that repeat the split node's history are removed as at construction.
+
 **`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
 
 **Compatibility (§4.1).** A one-element list is the single `unless`; an empty list is none. Task and
-workflow checksums do not include gates, so none changes. A gated-off job's identity names its
-gate (§2.3(b)), so a node with several `unless` gates has new identities for its gated-off and
-gate-absent elements. The job checksum of a `select(n)` task changes once, as its function's code
-is part of its identity. A node with both gates whose `when` is `Absent` and `unless` true now
-completes `gated` instead of `absent`.
+workflow checksums do not include gates, so none changes. A gated-off or gate-absent job's identity
+names the deciding gate (§2.3(b)), so a node with several `unless` gates has new identities for
+those elements. The job checksum of a `select(n)` task changes once, as its function's code is part
+of its identity. A node with both a single `unless` and `when` changes in four of the nine
+combinations, as `unless` is now read first:
+
+| `unless` | `when` | before | after |
+|---|---|---|---|
+| true | false | gated, identity names `_when` | gated, identity names `_unless` |
+| true | `Absent` | absent, `_when` | gated, `_unless` |
+| `Absent` | false | gated, `_when` | absent with the gate's cause, `_unless` |
+| `Absent` | `Absent` | absent, `_when` | absent, `_unless` |
+
+In a route, case `k > 0` of every record that takes an earlier case is the first row.
