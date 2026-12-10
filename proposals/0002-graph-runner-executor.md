@@ -309,7 +309,7 @@ class Absent:
 - **A failure stays a failure.** `errored` and `unrunnable` are unchanged, and an `Absent` never
   appears in an error summary.
 
-**(b) A gate on a node: `workflow.add(task, when=lazy_bool)` or `unless=lazy_bool`.**
+**(b) A gate on a node: `workflow.add(task, when=lazy_bool)` or `unless=lazy_bool` (or a list of them, revision 11).**
 - **Precedence (the safety rule).** For each released element the runner evaluates, in order:
   1. the gate;
   2. propagation of `Absent` inputs (§2.3(a));
@@ -349,9 +349,11 @@ class Absent:
 - **Gate and data from different splits** combine as any two inputs from different upstream states
   do: the upstream states are combined outer unless the node's own splitter says otherwise
   (`state.py:478-526`).
-- **Values.** `when` true or `unless` false: the element proceeds to step 2. Otherwise it completes
+- **Values.** The gates follow the ordered rule of the revision 11 amendment: the `unless` gates in
+  order, then `when`, and the first that does not pass decides. All pass (`unless` false, `when`
+  true): the element proceeds to step 2. A true `unless` or a false `when`: it completes
   with every output `Absent(cause="not-routed", source=node)` and is reported as
-  `Settled(how="gated")`. A gate that is itself `Absent` propagates (`how="absent"`). The gate is
+  `Settled(how="gated")`. An `Absent` gate propagates (`how="absent"`). The gate is
   read before the element's data inputs are resolved: an element that stops at step 1 waits for its
   data upstreams, as for any input, but its data are never read or coerced. A gate is typed `bool`;
   anything else is a wiring error. A plain `bool` (a workflow input, concrete at construction) is a
@@ -360,7 +362,8 @@ class Absent:
   the node and the gate.
 - **A gated-off job's identity** is an absence record, as for a propagated job (§2.3(a)): the task
   type, `-absent-` and the digest of the reader's task definition, the unsuffixed checksum of the
-  job the gate was read from, and the triple `(_when or _unless, -1, "not-routed")`. Two nodes with
+  job the gate was read from, and the triple `(<gate>, -1, "not-routed")`, where `<gate>` is
+  `_when`, `_unless`, or `_unless_<k>` for the `k`-th of several `unless` gates. Two nodes with
   one task definition gated by one predicate element share it; their results differ only in
   `source`, which is provenance. It is never looked up, shared or committed.
 
@@ -368,8 +371,10 @@ class Absent:
 - A route is gated branches plus a merge. The merge selects on the gates, not on presence: a
   routed branch may itself return a content `Absent`, which must reach the reader with its cause.
 - `pydra.compose.select(n)` builds a task class with inputs `when_0 … when_{n-1}` (bool, accept)
-  and `value_0 … value_{n-1}` (accept). It returns `value_k` for the first `k` whose `when_k` is
-  true, whatever that value is, and `Absent("not-routed")` if none is true.
+  and `value_0 … value_{n-1}` (accept). It follows the ordered rule of the revision 11 amendment:
+  `value_k` for a true `when_k` that is the first gate not `False`, whatever that value is; that
+  gate's own `Absent` if the first gate not `False` is one; `Absent("not-routed")` if every gate is
+  `False`.
 - It is generated per arity because only top-level lazy fields are resolved
   (`submitter.py:1153-1157`); a variadic or list-of-lazy input is not. Revision 9 resolves lazy
   fields inside list, tuple and dict inputs (see its amendment); `select(n)` is unchanged.
@@ -1373,3 +1378,29 @@ Job checksums do not include it.
 **Delivery (§4.3).** G-29, after E2: A, `combine(..., by=)` on the static `State`, the task hash,
 the lineage rule, one `State` constructor for a node and a top-level task, and a node error for
 `by` on a partial node; B, the grouped combiner on a partial node.
+
+## Amendment (2026-12-10, rev. 11): one ordered rule for gates
+
+**The rule (§2.3(b), §2.3(c)).** Walk the gates in case order. The first gate that is not `False`
+decides: `True` runs that case; an `Absent` makes the result that `Absent`, its cause and source
+kept; gates after the deciding one are not consulted. If every gate is `False`, the result is
+`Absent("not-routed")`. Before this revision the gate step and `select(n)` disagreed: the gate step
+propagated an `Absent` gate, while `select(n)` skipped it as if `False` and could return a later
+case's value or `not-routed`.
+
+**The gate step.** `workflow.add(..., unless=)` takes a `bool` lazy field or a list of them. The
+case order of a node is its `unless` gates in the given order, then `when`; an `unless` passes when
+`False`, `when` when `True`. A true `unless` or a false `when` is `gated`; an `Absent` gate is
+`absent` with that gate's cause. Before, `when` was read before `unless`, so an `Absent` own gate
+hid a true earlier gate. A route of `n` cases gates case `k` with `when=<gate k>` and
+`unless=[<gate 0>, …, <gate k-1>]`, and merges with `select(n)` on the same gates; each case and the
+merge then agree on every input, an `Absent` gate included.
+
+**`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
+
+**Compatibility (§4.1).** A one-element list is the single `unless`; an empty list is none. Task and
+workflow checksums do not include gates, so none changes. A gated-off job's identity names its
+gate (§2.3(b)), so a node with several `unless` gates has new identities for its gated-off and
+gate-absent elements. The job checksum of a `select(n)` task changes once, as its function's code
+is part of its identity. A node with both gates whose `when` is `Absent` and `unless` true now
+completes `gated` instead of `absent`.
