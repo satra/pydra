@@ -1402,11 +1402,20 @@ unrunnable even when an earlier gate decides. A producer of a costly later gate 
 on the earlier ones, `workflow.add(Gate_k(...), unless=[<gate 0>, …, <gate k-1>])`: when an earlier
 gate decides, the producer completes `not-routed` without running, and its gate is never read.
 
-**Routes over a split.** A route per record reads its gates from one node that holds the split, or
-from nodes whose states are zipped: every case and the merge then have one element per record.
-Gates read from separate nodes that each inherit the split are different upstream states, which
-combine outer (§2.3(b)): with `n` records a node reading two such gates has `n²` elements. That is
-`State`'s rule for two upstream states, not a fault.
+**Routes over a split.** Every case and the merge of a route per record have one element per
+record, whether the gates come from one node that holds the split or from separate nodes that each
+inherit it (the sibling rule below).
+
+**Siblings share their split (G-31).** Inputs that trace back to one split, directly or through any
+chain of nodes with no splitter or combiner of their own, share that split's index. This extends
+`State`'s same-split rule (`test_state_connect_8`: inputs with a shared history have the same
+index) from an upstream read beside its readers to readers read without it: `M(S, T)` with
+`S = Inc(R)` and `T = Double(R)` over a split `R` has one element per element of `R`, as `M(R, S, T)`
+does. A sibling with its own split (`T = Mul(R).split(["_R", "y"])`) holds the shared split, so the
+other sibling is read at the projection of its elements (`n·m`, not `n²·m`). Independent splits
+still cross, and an outer splitter the user writes over siblings (`.split(["_S", "_T"])`) means what
+it says. A key-aligned upstream and the source of an inner split keep their pairing; a sibling of an
+inner-split source is read with that source, as before.
 
 **A diamond over one split (G-31).** A node that reads a split node and readers that only inherit
 its state, directly or through a chain of nodes with no splitter or combiner of their own, has one
@@ -1450,5 +1459,11 @@ product of its readers' states (`n³` for a split node and two readers), so its 
 its job checksums change. A node that reads a zip member both directly and through the zip had the
 outer product too, and now has the zip's elements. The old outer products were silent wrong
 results, corrected as #1139 corrected one: the checksums change because the elements were wrong.
-Shapes that read an upstream beside a descendant holding it, or a root-split diamond, raised at
-execution before, and now build.
+Siblings read without their shared split had the outer product of the siblings' states (`n²` for two
+siblings over `n` records, `n²·m` beside a sibling with its own split) and now have `n` (`n·m`): a
+silent wrong result of the same class, so their element count and job checksums change too. The
+root-split diamond and the outer, zip and own-split shapes read beside a descendant raised at
+execution before and now build; the zip member read beside its zip, the non-root diamond and the
+siblings ran silently as outer products before. A node with a projected upstream is never expanded
+per element: it takes the barrier path, and on ragged upstreams, where a barrier cannot form, it is
+refused with a typed `PydraStateError` where it used to run as an outer product.
