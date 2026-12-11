@@ -135,7 +135,7 @@ that is not a failure. This section answers from the code which of these pydra h
   release it per element: a node whose splitter reads an upstream output is started only when every
   upstream node is done (`_splits_upstream_output`, `submitter.py:1214-1221`, used at
   `:1244-1256`). 0001 §3.1 step 2 (E2, the partial-`State` refactor) removes this barrier for
-  every shape except six, which keep it (below and the E2 row of §4.3).
+  every shape except four, which keep it (below and the E2 row of §4.3).
 - **E2 as implemented (pydra #949).** A node whose splitter reads an upstream output is partial:
   each upstream element's sub-state expands as a block when that element succeeds, and its elements
   are released then. Each element carries `state_key`, a flat tuple of field coordinates such as
@@ -143,16 +143,18 @@ that is not a failure. This section answers from the code which of these pydra h
   filled only when the node seals; a node with a failed block never seals and its elements keep
   `state_index=None`. Every report on a partial node (error entries, error strings such as
   `Job 'B[1,0]'`, `Unrunnable`, `stuck()`) names the key, so names do not depend on timing. Element
-  order and checksums equal today's over every rectangular split. Six shapes keep the barrier:
+  order and checksums equal today's over every rectangular split. Four shapes keep the barrier:
   (1) `.` between an inner axis and a static axis or an axis from another source; (2) `.` over two
   partial upstream states; (3) a user-supplied `container_ndim > 1` on an inner input; (4) a
-  combiner that removes a block coordinate but keeps that block's inner coordinate; (5) an inner
-  split beside a non-split input from the same source, or from a stateful upstream not reached
-  through an upstream-state term; (6) a combiner name that matches no path, or more than one. A
-  barrier node that would mispair ragged or combined inner inputs records a node-level resolution
-  error instead of a wrong result. The amendment of 2026-12-09 narrows shapes (1), (2) and (5): a
-  scalar splitter over upstream states that share axes, or that pairs them with one inner field,
-  pairs elements by state key.
+  combiner that removes a block coordinate but keeps that block's inner coordinate. A barrier node
+  that would mispair ragged or combined inner inputs records a node-level resolution error instead
+  of a wrong result. The amendment of 2026-12-09 narrows shapes (1) and (2): a scalar splitter over
+  upstream states that share axes, or that pairs them with one inner field, pairs elements by state
+  key. Two former shapes are settled by the same-split rule of the revision 11 amendment: an inner
+  split beside an input from the same source, or from an upstream tracing back to its split, reads
+  that input at the source's element (a node reading the source's own unsplit field stays a barrier
+  and reads it there); and a node reading two inner splits over one source without a splitter that
+  pairs or crosses them, which a combiner could not name, is refused at construction.
 - **Wrong today, corrected by E2 (pydra #945).** Five cases give wrong results or raise now, and are
   the only ones whose outputs and checksums change: a ragged inner split (`n=[1,3]` gives
   `[11, 31]`, not `[11, 31, 32, 33]`); a per-element empty split, which raises `IndexError`; a split
@@ -1047,7 +1049,7 @@ additions behind them.
 | R6 | flattening: one runner per call; the runner leases, checks, expands and commits workflow jobs; `Lease.try_take` and `Round.retry_after`; array key gains the workflow path; the workflow-job steps take their `PortableStore` form when RFC 0003 P4 and P5 are in | R4, R5 | named changes (§4.1); tests updated for them |
 | R7 | driver model: `Round.settled`, `Round.unrunnable`, `NotRun`/`RunIncomplete`, `upstream()`, `lookup_before_dispatch`, `read_succeeded` in the protocol; `job.attempt` on handed-out jobs, and `find(job)` with `job.verify` when the store has `find` | R4 | opt-in |
 | R8 | `plan()` (subsumes J2) | R6, F2, B2 | opt-in |
-| E2 | partial `State` (0001 §3.1 step 2): per-element release of nested fan-out, `state_key`, the `"expansion"` phase and `Unrunnable.key`/`block`, including an `Absent` splitter input per element | R1 | 0001's; barrier kept for the six shapes of §2.2, narrowed by the amendment of 2026-12-09; corrects the ragged, empty, combined-source, mixed-scalar and static-combine cases (#945), whose checksums change; the `test_readiness` resplit and bad-input tests change expectations to keys |
+| E2 | partial `State` (0001 §3.1 step 2): per-element release of nested fan-out, `state_key`, the `"expansion"` phase and `Unrunnable.key`/`block`, including an `Absent` splitter input per element | R1 | 0001's; barrier kept for the four shapes of §2.2, narrowed by the amendment of 2026-12-09, the two others settled by the same-split rule of revision 11; corrects the ragged, empty, combined-source, mixed-scalar and static-combine cases (#945), whose checksums change; the `test_readiness` resplit and bad-input tests change expectations to keys |
 | R10a | `Absent`: hashing, `absent=` with its defaults, propagation at release, coercion, `WorkflowOutputs`, the absence suffix for supplied checksums and unhashed fields; whole-node absence for a splitter input; after E2, per-element absence of a splitter input (no elements in that element's sub-state, an absent group read as the `Absent`, downstream partial combines form the absent group, a barrier path reads an empty sub-state and raises `AbsentGroupError` where a combine would keep an absent group). A single value that is an `Absent` propagates under `"drop"` (it has no elements to drop); a combined read of a wholly absent node is that `Absent`, so `"drop"` gives an empty list. A whole-value `Absent` has element index -1 in its triple | R6, E2 | opt-in |
 | R10b | `when=`/`unless=`: node inputs, upstream states, lazy reads and edges; the precedence rule, with the gate read before data inputs are resolved; `Settled(how="gated")`, the gated-job identity and `PlanNode.gated`; a `bool` or an `Any`-typed lazy gate checked when read; `select(n)` (`pydra.compose.select`, a callable module, as `pydra.compose` is a namespace package; `from pydra.compose.select import select` also works) | R10a | opt-in |
 | R11 | `workflow.loop` as a runtime while-loop: a `LoopTask` whose frame the runner grows one round at a time; `carry=`, `index=`, optional `max_rounds`; outputs `rounds`, `converged`, `stopped`; the cycle stop; a two-round memory window; `Round.loops`, `PlanNode.rounds`/`max_rounds` and state `"looping"`; `GraphRunner.done` waits for an open loop on an unowned root | R6, R10b, E2 | opt-in |
@@ -1423,10 +1425,21 @@ not name, `State` completes the previous-state splitter by one rule:
    itself, its siblings and the source's descendants, is key-aligned with the source
    (`State.aligned`), as `split(("_S", "x"), ...)` writes it: each item reads its own record's value.
    A field of the inner-split source that the node does not split is read at the source's element.
-3. Two upstreams whose axes overlap without either holding the other (each adds axes to a shared
-   split: `M(G, B)` with `G` splitting `["_R", "y"]` and `B` splitting `A`'s items) have no element
-   pairing, and the node is refused at construction with `PydraStateError`; name both in an outer
-   splitter, or read one through a node that holds both.
+3. Two upstreams whose axes overlap without either holding the other's elements (each adds axes to
+   a shared split: `M(G, B)` with `G` splitting `["_R", "y"]` and `B` splitting `A`'s items; or a
+   zip beside an outer product of the same splits) have no element pairing, and the node is refused
+   at construction with `PydraStateError`. The message names the zip that pairs them,
+   `("_G", "_B")`, the outer splitter that crosses them, `["_G", "_B"]`, and reading one through a
+   node that holds both.
+
+The rule applies beside a splitter the user writes as well: an upstream the splitter does not name,
+a gate included (`when=`/`unless=` from a mapped node beside `.split(("_X", "_records"))`), is read
+at the element of the named term that holds its axes. A keyed operand (`split(("_S", "x"), ...)`,
+or an upstream key-aligned by step 2) whose axes are not held by the inner-split source and the
+items it splits is refused at construction, from the graph alone, before any upstream runs. An
+upstream that pairs split fields by position is read at another upstream's element only when that
+upstream pairs them the same way. The previous-state indices are evaluated as the splitter's RPN, so
+a zip group beside other terms keeps its length.
 
 An outer splitter the user writes is kept as written, over siblings (`.split(["_S", "_T"])`) and
 over a node and its own ancestor (`.split(["_S", "_R"])`): both cross, `n²`. A node with a projected
@@ -1439,10 +1452,14 @@ and values from the DAG by hand, without `State`; `test_state_sweep.py` generate
 combines; explicit outer and zip splitters; rect and ragged data) and requires each to give the
 oracle's values or a `PydraStateError` whose reason is on an allowlist: a keyed operand over an axis
 the node does not hold, a partial upstream read through a splitter that cannot be expanded per
-element, two upstreams that each add axes to a shared split, an inner split over values of unequal
-lengths outside a partial node, and a key-aligned upstream in a node that cannot be expanded per
-element. It runs 8770 shapes: 4723 give the oracle's values, 4047
-are allowlisted refusals, none is anything else.
+element, two upstreams sharing a split without either holding the other's elements, an inner split
+over values of unequal lengths outside a partial node, and a key-aligned upstream in a node that
+cannot be expanded per element. The oracle honours a key: a keyed operand that does not share the
+inner-split source's split must be refused. The generator also adds a zip node, an outer-product
+node over two roots, a gate (`when=` from a mapped node) and splitters that name only some inputs.
+It covers 9854 shape runs (6155 shapes on two data sets, less 2456 zips of unequal lengths that are
+not valid requests): 5645 give the oracle's values, 4209 are allowlisted refusals, and 0 are
+anything else. On the previous commit the V-1 shapes crashed with an untyped `IndexError`.
 
 **`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
 
