@@ -1404,41 +1404,45 @@ gate decides, the producer completes `not-routed` without running, and its gate 
 
 **Routes over a split.** Every case and the merge of a route per record have one element per
 record, whether the gates come from one node that holds the split or from separate nodes that each
-inherit it (the sibling rule below).
+inherit it (the same-split rule below).
 
-**Siblings share their split (G-31).** Inputs that trace back to one split, directly or through any
-chain of nodes with no splitter or combiner of their own, share that split's index. This extends
-`State`'s same-split rule (`test_state_connect_8`: inputs with a shared history have the same
-index) from an upstream read beside its readers to readers read without it: `M(S, T)` with
-`S = Inc(R)` and `T = Double(R)` over a split `R` has one element per element of `R`, as `M(R, S, T)`
-does. A sibling with its own split (`T = Mul(R).split(["_R", "y"])`) holds the shared split, so the
-other sibling is read at the projection of its elements (`n·m`, not `n²·m`). Independent splits
-still cross. An outer splitter the user writes means what it says, over siblings
-(`.split(["_S", "_T"])`) and over a node and its own ancestor (`.split(["_S", "_R"])` with
-`S = Inc(R)`): both cross, `n²`. A key-aligned upstream and the source of an inner split keep their
-pairing. A sibling of an inner-split source (`Add(d=S.out).split("x", x=A.out)` with `S` and `A`
-both inheriting `R`) is key-aligned with it, as `split(("_S", "x"), ...)` writes it: each item reads
-its own record's value. A node that descends from the inner-split source itself is read with that
-source, as before (the "same source" barrier shape of §2.2).
+**The same-split rule (G-31).** An upstream's axes are the split fields its elements are
+indexed by after its combiner (`splitter_rpn_final`; an inner split's own field, a group axis). Two
+inputs whose axes come from one split share that split's index; independent splits cross; a
+splitter the user writes means what it says. Concretely, for the upstreams a node's splitter does
+not name, `State` completes the previous-state splitter by one rule:
 
-**A diamond over one split (G-31).** A node that reads a split node and readers that only inherit
-its state, directly or through a chain of nodes with no splitter or combiner of their own, has one
-element per element of that node, whether the node is a root split, a reader of one, a scalar zip
-such as `("_A", "_B")`, or a zip outer a split such as `[("_A", "_B"), "_S"]`. The inheriting
-readers are dropped from the node's previous states and their fields are read at the split node's
-element.
+1. An upstream whose axes are a subset of another listed upstream's is read at the projection of
+   that upstream's element: the element whose state keys equal the matching keys of the node's
+   element (`State.projected`). This covers a diamond over any split (root, reader, zip, zip outer a
+   split), siblings read without their split (`M(S, T)` with `S = Inc(R)`, `T = Double(R)`, through
+   chains of any length), an ancestor beside a descendant (`M(P, A, B)`, `M(S, G)` with `G` splitting
+   `["_S", "b"]`), a combined node beside the node it combines, and a sibling with its own split
+   (`n·m`, not `n²·m`).
+2. An upstream that traces back to the split an inner-split source holds, including that split node
+   itself, its siblings and the source's descendants, is key-aligned with the source
+   (`State.aligned`), as `split(("_S", "x"), ...)` writes it: each item reads its own record's value.
+   A field of the inner-split source that the node does not split is read at the source's element.
+3. Two upstreams whose axes overlap without either holding the other (each adds axes to a shared
+   split: `M(G, B)` with `G` splitting `["_R", "y"]` and `B` splitting `A`'s items) have no element
+   pairing, and the node is refused at construction with `PydraStateError`; name both in an outer
+   splitter, or read one through a node that holds both.
 
-**An upstream read beside a descendant that holds it.** A node that reads an upstream `X` directly
-and through a descendant `Y` whose state keeps every axis of `X` (`M(P, A, B)` with `P` outer or
-zipped over `A` and `B`; `M(S, G)` with `G` splitting `["_S", "b"]`; `M(P, S)` with `S` an outer
-term of `P`) has `Y`'s elements, and reads `X` at the projection of each: the element of `X` whose
-state keys equal those of `Y`'s element (`State.projected`). An upstream whose axes `Y` combined
-away is not held by `Y`, and the two combine outer. Before, this held for a root split
-only: a diamond over any other split node gave the outer product of the readers' states, and a
-merge reading a split gate node and its branches raised `TypeError` in `State._remove_repeated`
-when the execution graph re-completed its previous states. A previous-state splitter that is a
-tuple, a list holding a tuple, or a nested mix is completed and deduplicated term by term.
+An outer splitter the user writes is kept as written, over siblings (`.split(["_S", "_T"])`) and
+over a node and its own ancestor (`.split(["_S", "_R"])`): both cross, `n²`. A node with a projected
+upstream is never expanded per element: it takes the barrier path. A previous-state splitter that is
+a tuple, a list holding a tuple, or a nested mix is completed and deduplicated term by term.
 
+**Checked against an oracle.** `pydra/engine/tests/state_oracle.py` computes each reader's elements
+and values from the DAG by hand, without `State`; `test_state_sweep.py` generates reader shapes
+(depth up to 3 from the root split; siblings, chains, inner splits keyed and unkeyed, own splits,
+combines; explicit outer and zip splitters; rect and ragged data) and requires each to give the
+oracle's values or a `PydraStateError` whose reason is on an allowlist: a keyed operand over an axis
+the node does not hold, a partial upstream read through a splitter that cannot be expanded per
+element, two upstreams that each add axes to a shared split, an inner split over values of unequal
+lengths outside a partial node, and a key-aligned upstream in a node that cannot be expanded per
+element. It runs 8770 shapes: 4723 give the oracle's values, 4047
+are allowlisted refusals, none is anything else.
 
 **`select(n)`.** An `Absent` `when_k` met before any true gate is the output, source kept.
 
@@ -1458,19 +1462,17 @@ combinations, as `unless` is now read first:
 
 In a route, case `k > 0` of every record that takes an earlier case is the first row.
 
-A diamond over a split node that is not a root (G-31) now has `n` elements where it had the outer
-product of its readers' states (`n³` for a split node and two readers), so its element count and
-its job checksums change. A node that reads a zip member both directly and through the zip had the
-outer product too, and now has the zip's elements. The old outer products were silent wrong
-results, corrected as #1139 corrected one: the checksums change because the elements were wrong.
-Siblings read without their shared split had the outer product of the siblings' states (`n²` for two
-siblings over `n` records, `n²·m` beside a sibling with its own split) and now have `n` (`n·m`): a
-silent wrong result of the same class, so their element count and job checksums change too. The
-root-split diamond and the outer, zip and own-split shapes read beside a descendant raised at
-execution before and now build; the zip member read beside its zip, the non-root diamond and the
-siblings ran silently as outer products before. A sibling of an inner-split source was read whole
-in every element (or at record 0 before G-31), a silent wrong result; its values change. An
-explicit outer splitter over a node and its own ancestor was collapsed to `n` elements and now has
-`n²`. A node with a projected upstream is never expanded
-per element: it takes the barrier path, and on ragged upstreams, where a barrier cannot form, it is
-refused with a typed `PydraStateError` where it used to run as an outer product.
+G-31 changes elements, values and job checksums only where the old result was a silent wrong
+result, corrected as #1139 corrected one: a diamond over a non-root split (`n³` before, `n` now),
+siblings read without their split (`n²`, `n²·m` before; `n`, `n·m` now), a zip member read beside
+its zip, the record split or a sibling of an inner-split source read beside the inner split (read
+whole, crossed, or at record 0 before; at each item's record now), and a reader of the inner-split
+source's descendant (shape 5 of §2.2, an untyped error before, now its values). Two upstreams that
+each add axes to a shared split (two inner splits over one source, or an own split beside an inner
+split) crossed every record with every other before and are refused now; shape 6 of §2.2 becomes
+that refusal instead of a `KeyError`. Two nodes grouping one field by equal positions hold one axis
+and pair, where they multiplied. An explicit outer splitter over a node and its own ancestor was
+collapsed to `n` and now crosses. The root-split diamond and the outer, zip and own-split shapes read
+beside a descendant raised at execution before and now build. On ragged upstreams a node that needs
+a barrier is refused with a typed `PydraStateError`, where it ran as an outer product. Workflows
+without these shapes keep their workflow and job checksums.
