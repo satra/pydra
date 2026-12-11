@@ -1413,9 +1413,13 @@ index) from an upstream read beside its readers to readers read without it: `M(S
 `S = Inc(R)` and `T = Double(R)` over a split `R` has one element per element of `R`, as `M(R, S, T)`
 does. A sibling with its own split (`T = Mul(R).split(["_R", "y"])`) holds the shared split, so the
 other sibling is read at the projection of its elements (`n·m`, not `n²·m`). Independent splits
-still cross, and an outer splitter the user writes over siblings (`.split(["_S", "_T"])`) means what
-it says. A key-aligned upstream and the source of an inner split keep their pairing; a sibling of an
-inner-split source is read with that source, as before.
+still cross. An outer splitter the user writes means what it says, over siblings
+(`.split(["_S", "_T"])`) and over a node and its own ancestor (`.split(["_S", "_R"])` with
+`S = Inc(R)`): both cross, `n²`. A key-aligned upstream and the source of an inner split keep their
+pairing. A sibling of an inner-split source (`Add(d=S.out).split("x", x=A.out)` with `S` and `A`
+both inheriting `R`) is key-aligned with it, as `split(("_S", "x"), ...)` writes it: each item reads
+its own record's value. A node that descends from the inner-split source itself is read with that
+source, as before (the "same source" barrier shape of §2.2).
 
 **A diamond over one split (G-31).** A node that reads a split node and readers that only inherit
 its state, directly or through a chain of nodes with no splitter or combiner of their own, has one
@@ -1464,6 +1468,9 @@ siblings over `n` records, `n²·m` beside a sibling with its own split) and now
 silent wrong result of the same class, so their element count and job checksums change too. The
 root-split diamond and the outer, zip and own-split shapes read beside a descendant raised at
 execution before and now build; the zip member read beside its zip, the non-root diamond and the
-siblings ran silently as outer products before. A node with a projected upstream is never expanded
+siblings ran silently as outer products before. A sibling of an inner-split source was read whole
+in every element (or at record 0 before G-31), a silent wrong result; its values change. An
+explicit outer splitter over a node and its own ancestor was collapsed to `n` elements and now has
+`n²`. A node with a projected upstream is never expanded
 per element: it takes the barrier path, and on ragged upstreams, where a barrier cannot form, it is
 refused with a typed `PydraStateError` where it used to run as an outer product.
