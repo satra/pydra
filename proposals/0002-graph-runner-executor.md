@@ -1428,9 +1428,10 @@ not name, `State` completes the previous-state splitter by one rule:
 3. Two upstreams whose axes overlap without either holding the other's elements (each adds axes to
    a shared split: `M(G, B)` with `G` splitting `["_R", "y"]` and `B` splitting `A`'s items; or a
    zip beside an outer product of the same splits) have no element pairing, and the node is refused
-   at construction with `PydraStateError`. The message names the zip that pairs them,
-   `("_G", "_B")`, the outer splitter that crosses them, `["_G", "_B"]`, and reading one through a
-   node that holds both.
+   at construction with `PydraStateError`. The message names the outer splitter that crosses them,
+   `["_G", "_B"]`, and reading both through a node that holds both; it names a zip, `("_B", "_BK")`,
+   only when the axes each adds beyond the shared split are items of one source, so the zip pairs
+   them item by item.
 
 The rule applies beside a splitter the user writes as well: an upstream the splitter does not name,
 a gate included (`when=`/`unless=` from a mapped node beside `.split(("_X", "_records"))`), is read
