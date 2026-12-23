@@ -3,6 +3,7 @@
 import builtins
 import contextlib
 import copyreg
+import io
 import dataclasses
 import json
 import sys
@@ -27,6 +28,7 @@ from functools import singledispatch
 from hashlib import blake2b, sha256
 from time import time_ns
 import logging
+import socket
 from typing import (
     Dict,
     Iterator,
@@ -661,11 +663,56 @@ def bytes_repr_mappingproxy(
     yield b"}"
 
 
-@register_serializer(type(threading.Lock()))
-@register_serializer(type(threading.RLock()))
+_LOCK_TYPES: list[type] = [type(threading.Lock()), type(threading.RLock())]
+try:
+    from _multiprocessing import SemLock
+except ImportError:  # platforms without sem_open
+    pass
+else:
+    _LOCK_TYPES.append(SemLock)
+
+
 def bytes_repr_lock(obj: object, cache: Cache) -> Iterator[bytes]:
     """A lock is runtime machinery with no value: its type alone"""
     yield f"{type(obj).__module__}.{type(obj).__qualname__}".encode()
+
+
+for _lock_type in _LOCK_TYPES:
+    register_serializer(_lock_type, bytes_repr_lock)
+
+
+@register_serializer(io.IOBase)
+@register_serializer(socket.socket)
+def bytes_repr_handle(obj: object, cache: Cache) -> Iterator[bytes]:
+    """An open file or stream handle has no value of its own: refused"""
+    raise UnhashableError(
+        f"cannot hash the open handle {obj!r}: pass its path, or a fileformats File"
+    )
+
+
+@register_serializer(io.BytesIO)
+@register_serializer(io.StringIO)
+def bytes_repr_memory_stream(
+    obj: io.BytesIO | io.StringIO, cache: Cache
+) -> Iterator[bytes]:
+    """An in-memory stream by its contents and position"""
+    yield f"{type(obj).__qualname__}:{obj.tell()}:".encode()
+    yield bytes(hash_single(obj.getvalue(), cache))
+
+
+@register_serializer(type({}.keys()))
+@register_serializer(type({}.values()))
+@register_serializer(type({}.items()))
+def bytes_repr_dict_view(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
+    yield f"{type(obj).__name__}:(".encode()
+    yield from bytes_repr_sequence_contents(list(obj), cache)
+    yield b")"
+
+
+@register_serializer
+def bytes_repr_logger(obj: logging.Logger, cache: Cache) -> Iterator[bytes]:
+    """A logger by its name, as the code walk keys one: its handlers are runtime state"""
+    yield f"logger:{obj.name}".encode()
 
 
 @register_serializer
@@ -2360,6 +2407,11 @@ class _CodeWalk:
     def reference(self, name: str, value: ty.Any, reader: ty.Any) -> bytes:
         try:
             return self.serialize(value, name.rpartition(":")[2].split(".")[-1])
+        except UnhashableError:
+            # runtime state, not code: keyed by where it is bound and its type
+            self.dynamic = True
+            binding = f"{reader.__module__}.{name}"
+            return f"unhashable:{binding}:{_qualified_name(type(value))}".encode()
         except Exception as e:
             kind, _, var = name.rpartition(":")
             verb = "captured" if kind.endswith("closure") else "read"
@@ -2882,7 +2934,11 @@ def bytes_repr_mapping_contents(mapping: Mapping, cache: Cache) -> Iterator[byte
         >>> b''.join(generator)
         b'str:1:a=...str:1:b=...'
     """
-    for key in sorted(mapping):
+    try:
+        keys = sorted(mapping)
+    except TypeError:  # keys with no order: order them by their hashes
+        keys = sorted(mapping, key=lambda k: bytes(hash_single(k, cache)))
+    for key in keys:
         yield from bytes_repr(key, cache)
         yield b"="
         yield bytes(hash_single(mapping[key], cache))
