@@ -1,15 +1,25 @@
 """Objects with no attributes to hash hash by what ``__reduce_ex__`` gives."""
 
 import array
+import cmath
 import collections
 import copy
 import dataclasses
 import decimal
+import gc
+import logging
+import math
+import queue
 import re
 import threading
+import types
+import typing as ty
+import weakref
 
 import pytest
 
+from pydra.compose import python
+from pydra.engine.submitter import Submitter
 from pydra.utils import hash as hash_module
 from pydra.utils.hash import hash_function
 
@@ -42,9 +52,95 @@ def twin(value):
 
 
 def test_an_unreducible_object_is_refused():
-    with pytest.raises(hash_module.UnhashableError, match="lock"):
-        hash_function(threading.Lock())
+    with pytest.raises(hash_module.UnhashableError, match="generator"):
+        hash_function(x for x in [1])
     assert issubclass(hash_module.UnhashableError, TypeError)
+
+
+def test_globals_are_qualified_by_module():
+    assert hash_function(math.sqrt) != hash_function(cmath.sqrt)
+
+
+_LOCK = threading.Lock()
+
+
+class WithLock:
+    def __init__(self, value):
+        self.value = value
+        self.lock = threading.Lock()
+
+
+class ClassLock:
+    lock = threading.RLock()
+
+    def __init__(self, value):
+        self.value = value
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        threading.Lock,
+        threading.RLock,
+        lambda: WithLock(1),
+        lambda: ClassLock,
+        lambda: ClassLock(1),
+        queue.Queue,
+        threading.Event,
+        lambda: types.MappingProxyType({"a": 1}),
+        lambda: property(len),
+    ],
+)
+def test_runtime_machinery_hashes(make):
+    assert hash_function(make()) == hash_function(make())
+
+
+def test_lock_holders_hash_by_their_value():
+    assert hash_function(WithLock(1)) != hash_function(WithLock(2))
+    assert hash_function(ClassLock(1)) != hash_function(ClassLock(2))
+    proxy = types.MappingProxyType
+    assert hash_function(proxy({"a": 1})) != hash_function(proxy({"a": 2}))
+    assert hash_function(property(len)) != hash_function(property(abs))
+
+
+def test_logger_after_basic_config_hashes(monkeypatch):
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [logging.StreamHandler()])
+    child = logging.getLogger("pydra-hash-test-child")
+    assert hash_function(child) == hash_function(child)
+
+
+def test_weakref_hashes_by_its_referent_while_alive():
+    a, b = WithLock(1), WithLock(2)
+    ref_a, ref_b = weakref.ref(a), weakref.ref(b)
+    assert hash_function(ref_a) == hash_function(weakref.ref(a))
+    assert hash_function(ref_a) != hash_function(ref_b)
+    del a, b
+    gc.collect()
+    assert ref_a() is None
+    assert hash_function(ref_a) == hash_function(ref_b)
+
+
+@python.define
+def UsesLock(x: int) -> int:
+    with _LOCK:
+        return x + 1
+
+
+def test_task_closing_over_a_lock_runs(tmp_path):
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        assert sub(UsesLock(x=1)).outputs.out == 2
+
+
+@python.define
+def ReadValue(m: ty.Any) -> int:
+    return m.value
+
+
+def test_task_with_a_lock_holding_input_runs(tmp_path):
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        assert sub(ReadValue(m=WithLock(3))).outputs.out == 3
+        assert sub(ReadValue(m=WithLock(4))).outputs.out == 4
 
 
 @dataclasses.dataclass

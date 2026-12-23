@@ -514,11 +514,11 @@ def _bytes_repr_reduced(obj: object, cache: Cache) -> Iterator[bytes]:
         reduced = reducer(obj) if reducer is not None else obj.__reduce_ex__(4)
     except Exception as err:
         raise UnhashableError(
-            f"cannot hash {type(obj).__module__}.{type(obj).__qualname__}: it has no "
-            "attributes and cannot be pickled; register a serializer for it"
+            f"cannot hash {type(obj).__module__}.{type(obj).__qualname__}: it holds "
+            "no hashable attributes and cannot be pickled; register a serializer for it"
         ) from err
     if isinstance(reduced, str):
-        yield f"global:{reduced}".encode()
+        yield f"global:{getattr(obj, '__module__', None)}.{reduced}".encode()
         return
     func, args, *rest = reduced
     state, items, dict_items = (rest + [None, None, None])[:3]
@@ -650,6 +650,37 @@ def bytes_repr_dict(obj: dict, cache: Cache) -> Iterator[bytes]:
     yield b"dict:{"
     yield from bytes_repr_mapping_contents(obj, cache)
     yield b"}"
+
+
+@register_serializer
+def bytes_repr_mappingproxy(
+    obj: types.MappingProxyType, cache: Cache
+) -> Iterator[bytes]:
+    yield b"mappingproxy:{"
+    yield from bytes_repr_mapping_contents(obj, cache)
+    yield b"}"
+
+
+@register_serializer(type(threading.Lock()))
+@register_serializer(type(threading.RLock()))
+def bytes_repr_lock(obj: object, cache: Cache) -> Iterator[bytes]:
+    """A lock is runtime machinery with no value: its type alone"""
+    yield f"{type(obj).__module__}.{type(obj).__qualname__}".encode()
+
+
+@register_serializer
+def bytes_repr_property(obj: property, cache: Cache) -> Iterator[bytes]:
+    yield b"property:("
+    yield from bytes_repr_sequence_contents((obj.fget, obj.fset, obj.fdel), cache)
+    yield b")"
+
+
+@register_serializer
+def bytes_repr_weakref(obj: weakref.ref, cache: Cache) -> Iterator[bytes]:
+    """A live reference by its referent; a dead one by its type alone"""
+    referent = obj()
+    yield f"{type(obj).__module__}.{type(obj).__qualname__}:".encode()
+    yield b"dead" if referent is None else bytes(hash_single(referent, cache))
 
 
 @register_serializer
