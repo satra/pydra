@@ -319,15 +319,32 @@ class Cache:
     # the objects memoised by ``id`` (here, in ``digests``, and those made while hashing),
     # kept so that no id is reused for another object while the cache lives
     keepalive: ty.List[ty.Any] = attrs.field(factory=list, repr=False)
+    # while set (see `lenient`), a value with no faithful representation is hashed as
+    # ``unhashable:{type}`` instead of raising `UnhashableError`; memoised apart
+    is_lenient: bool = attrs.field(default=False, init=False)
+    _lenient_hashes: dict[int, Hash] = attrs.field(factory=dict, init=False)
+
+    @contextlib.contextmanager
+    def lenient(self) -> Iterator[None]:
+        """Hash the values a task's code reads: an unhashable leaf is keyed by its type"""
+        previous, self.is_lenient = self.is_lenient, True
+        try:
+            yield
+        finally:
+            self.is_lenient = previous
+
+    @property
+    def _memo(self) -> dict[int, Hash]:
+        return self._lenient_hashes if self.is_lenient else self._hashes
 
     def __getitem__(self, object_id: int) -> Hash:
-        return self._hashes[object_id]
+        return self._memo[object_id]
 
     def __setitem__(self, object_id: int, hsh: Hash):
-        self._hashes[object_id] = hsh
+        self._memo[object_id] = hsh
 
     def __contains__(self, object_id):
-        return object_id in self._hashes
+        return object_id in self._memo
 
 
 def hash_function(obj, **kwargs):
@@ -414,7 +431,7 @@ def hash_single(obj: object, cache: Cache) -> Hash:
                 the first bytes chunk from the bytes_repr iterator, passed if the first
                 chunk wasn't a local cache key
             """
-            h = blake2b(digest_size=16, person=b"pydra-hash")
+            h = _hasher()
             # We want to use the first chunk that was popped to check for a cache-key
             # if present
             if first is not None:
@@ -430,23 +447,34 @@ def hash_single(obj: object, cache: Cache) -> Hash:
         # return it if it is, otherwise calculate the hash and store it in the persistent
         # cache with that hash of that key (not to be confused with the hash of the
         # object that is saved/retrieved).
-        first = next(bytes_it)
-        if isinstance(first, tuple):
-            tp = type(obj)
-            key = (
-                tp.__module__,
-                tp.__name__,
-            ) + first
-            hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
-        else:
-            # If the first item is a bytes chunk (i.e. the object type doesn't have an
-            # associated 'cache-key'), then simply calculate the hash of the object,
-            # passing the first chunk to the `calc_hash` function so it can be included
-            # in the hash calculation
-            hsh = calc_hash(first=first)
+        try:
+            first = next(bytes_it)
+            if isinstance(first, tuple):
+                tp = type(obj)
+                key = (
+                    tp.__module__,
+                    tp.__name__,
+                ) + first
+                hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
+            else:
+                # If the first item is a bytes chunk (i.e. the object type doesn't have
+                # an associated 'cache-key'), then simply calculate the hash of the
+                # object, passing the first chunk to the `calc_hash` function so it can
+                # be included in the hash calculation
+                hsh = calc_hash(first=first)
+        except UnhashableError:
+            if not cache.is_lenient:
+                raise
+            h = _hasher()
+            h.update(f"unhashable:{_qualified_name(type(obj))}".encode())
+            hsh = Hash(h.digest())
         logger.debug("Hash of %s object is %s", obj, hsh)
         cache[objid] = hsh
     return cache[objid]
+
+
+def _hasher() -> "blake2b":
+    return blake2b(digest_size=16, person=b"pydra-hash")
 
 
 @runtime_checkable
@@ -684,7 +712,11 @@ for _lock_type in _LOCK_TYPES:
 @register_serializer(io.IOBase)
 @register_serializer(socket.socket)
 def bytes_repr_handle(obj: object, cache: Cache) -> Iterator[bytes]:
-    """An open file or stream handle has no value of its own: refused"""
+    """A standard stream by its name; any other open handle is refused"""
+    for name in ("stdin", "stdout", "stderr"):
+        if obj is getattr(sys, name) or obj is getattr(sys, f"__{name}__"):
+            yield f"stream:<{name}>".encode()
+            return
     raise UnhashableError(
         f"cannot hash the open handle {obj!r}: pass its path, or a fileformats File"
     )
@@ -713,6 +745,12 @@ def bytes_repr_dict_view(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
 def bytes_repr_logger(obj: logging.Logger, cache: Cache) -> Iterator[bytes]:
     """A logger by its name, as the code walk keys one: its handlers are runtime state"""
     yield f"logger:{obj.name}".encode()
+
+
+@register_serializer
+def bytes_repr_log_handler(obj: logging.Handler, cache: Cache) -> Iterator[bytes]:
+    """A log handler by its type and level: its stream is a runtime sink"""
+    yield f"{_qualified_name(type(obj))}:{obj.level}".encode()
 
 
 @register_serializer
@@ -2294,7 +2332,8 @@ class _CodeWalk:
     * a task class by its hash, or by the qualified name of its function if that is
       library code;
     * any other value by the ordinary value rules, and the type of a user-class
-      instance as a reference.
+      instance as a reference; a part of it with no faithful representation (a
+      connection, a ``ContextVar``) by its type (see `Cache.lenient`).
 
     With a declared `version`, the code of every definition is left out and the
     function's is replaced by its qualified name and the version; the references are
@@ -2406,12 +2445,8 @@ class _CodeWalk:
 
     def reference(self, name: str, value: ty.Any, reader: ty.Any) -> bytes:
         try:
-            return self.serialize(value, name.rpartition(":")[2].split(".")[-1])
-        except UnhashableError:
-            # runtime state, not code: keyed by where it is bound and its type
-            self.dynamic = True
-            binding = f"{reader.__module__}.{name}"
-            return f"unhashable:{binding}:{_qualified_name(type(value))}".encode()
+            with self.cache.lenient():
+                return self.serialize(value, name.rpartition(":")[2].split(".")[-1])
         except Exception as e:
             kind, _, var = name.rpartition(":")
             verb = "captured" if kind.endswith("closure") else "read"
@@ -2936,8 +2971,14 @@ def bytes_repr_mapping_contents(mapping: Mapping, cache: Cache) -> Iterator[byte
     """
     try:
         keys = sorted(mapping)
-    except TypeError:  # keys with no order: order them by their hashes
-        keys = sorted(mapping, key=lambda k: bytes(hash_single(k, cache)))
+    except TypeError:  # keys with no order: order the entries by their hashes
+        keys = sorted(
+            mapping,
+            key=lambda k: (
+                bytes(hash_single(k, cache)),
+                bytes(hash_single(mapping[k], cache)),
+            ),
+        )
     for key in keys:
         yield from bytes_repr(key, cache)
         yield b"="

@@ -126,9 +126,21 @@ does not define is an error.
 The walk of a function is memoised per process: it is reused while the source files it
 reached are unchanged and every name it reads still refers to the same object, and the
 values it reads are hashed again each time. Globals are read when the job is submitted,
-so rebinding a name in a notebook changes the hash. A global that cannot be hashed raises the ordinary hashing error, naming it; pass
-it as an input instead. The hash is only computed in the submitting process and carried
-with the job, so workers never recompute it.
+so rebinding a name in a notebook changes the hash. The hash is only computed in the
+submitting process and carried with the job, so workers never recompute it.
+
+Resources read by task code
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A value that task code reads and that has no content to hash, such as a database
+connection, a pool, a ``ContextVar`` or an open file, is keyed by its type only. The values
+beside it, such as the other entries of a configuration ``dict`` that holds a connection,
+stay keyed by value. Two tasks reading different resources of the same type therefore
+share a cache key: a closure over ``sqlite3.connect("a.db")`` and one over
+``sqlite3.connect("b.db")`` reuse each other's results. Pass the resource's path or URL as
+an input, or give the task ``checksum=``. Passed as inputs, the same values are refused
+with :class:`~pydra.utils.hash.UnhashableError`; a standard stream or a logger is hashed by
+its name, and a log handler by its type and level.
 
 
 Declared versions
