@@ -9,7 +9,8 @@ belong to the job and not to the task.
 The digest strings of the record are ``code@1`` (the walk of the executor), ``type@1``
 (the ``Outputs`` class) and, for each input, its typed digest from ``pydra.utils.digest``
 (``json@1``, ``npy@1``, ``file@1``, a registered one, or ``py@1`` for what has no digest
-form).
+form). A field with no faithful hash is ``uncacheable:<nonce>``, and its job runs uncached
+(`is_uncacheable`).
 
 A job's record is built once, in the submitting process, and carried with the job:
 ``Job.record``, ``Job.checksum`` and the store identity's ``key`` never rebuild it in a
@@ -23,8 +24,11 @@ meanwhile (``rehashed_in_worker``).
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import threading
 import typing as ty
+import uuid
 
 from pydra.utils.digest import digest, jcs
 from pydra.utils.general import add_exc_note
@@ -33,6 +37,7 @@ from pydra.utils.hash import (
     LIBRARY_PACKAGES,
     USER_PACKAGES_ENV_VAR,
     Cache,
+    UnhashableError,
     is_unversioned,
     _module_is_library,
     _package_overrides,
@@ -52,6 +57,7 @@ __all__ = [
     "DEFERRED",
     "IDENTITY_SCHEME",
     "is_deferred",
+    "is_uncacheable",
     "job_record",
     "record_checksum",
     "task_record",
@@ -68,6 +74,13 @@ TEMPLATE_PREFIX = "template:"
 # A node of a workflow's record whose run facts are not known at keying (RFC 0004
 # section 4.3); a record holding it at any depth is never served whole
 DEFERRED = "deferred"
+
+logger = logging.getLogger("pydra")
+
+# The digest of a field with no faithful hash: this prefix and a nonce drawn for each record,
+# so the record is never equal to another (see `is_uncacheable`)
+UNCACHEABLE_PREFIX = "uncacheable:"
+_mark_lock = threading.Lock()
 
 # The digests of the providers of a task's provided fields and of its batched callable,
 # under names no field can have (they are not identifiers)
@@ -116,39 +129,49 @@ def field_digests(
     carried = task._carried or {}
     fields = {f.name: f for f in get_fields(task)}
     digests = {}
+
+    def put(key: str, compute: ty.Callable[[], str]) -> None:
+        try:
+            digests[key] = compute()
+        except UnhashableError as err:
+            digests[key] = _uncacheable(task, key, err)
+
     if task._task_type() == "shell":
         for field in fields.values():
             if field.name == "executable":
                 continue
             key = TEMPLATE_PREFIX + field.name
-            digests[key] = (
-                carried[key][1]
-                if key in carried
-                else f"py@1:{hash_function(template_spec(field, cache), cache=cache)}"
-            )
+            if key in carried:
+                digests[key] = carried[key][1]
+            else:
+                put(
+                    key,
+                    lambda f=field: "py@1:"
+                    + hash_function(template_spec(f, cache), cache=cache),
+                )
     for name, value in inputs.items():
         if name in carried and carried[name][0] is getattr(task, name):
             if not rehashed_in_worker(fields.get(name), carried[name][0]):
                 digests[name] = carried[name][1]
                 continue
         if name == code_name:
-            digests[name] = f"code@1:{hash_function(value, cache=cache)}"
+            put(name, lambda v=value: f"code@1:{hash_function(v, cache=cache)}")
         else:
-            digests[name] = input_digest(name, value, cache)
-    digests["Outputs"] = (
-        carried["Outputs"][1]
-        if "Outputs" in carried
-        else type_digest(task.Outputs, cache)
-    )
+            put(name, lambda n=name, v=value: input_digest(n, v, cache))
+    if "Outputs" in carried:
+        digests["Outputs"] = carried["Outputs"][1]
+    else:
+        put("Outputs", lambda: type_digest(task.Outputs, cache))
     # which fields are provided, and by whom, is part of the task's interface (RFC 0005
     # section 3.1); keyed only when a field is provided, so other records are as they were
     if provided := provided_mapping(task):
-        digests[PROVIDED_KEY] = f"py@1:{hash_function(provided, cache=cache)}"
+        put(PROVIDED_KEY, lambda: f"py@1:{hash_function(provided, cache=cache)}")
     # the batched callable, as the executor is (RFC 0005 section 4.4); keyed only when one
     # is declared
     if (batched := getattr(type(task), "_batched", None)) is not None:
-        digests[BATCHED_KEY] = (
-            f"code@1:{hash_function(task._as_code(batched), cache=cache)}"
+        put(
+            BATCHED_KEY,
+            lambda: f"code@1:{hash_function(task._as_code(batched), cache=cache)}",
         )
     if collect and not carried:
         task._code_modules = frozenset(cache.modules)
@@ -157,6 +180,39 @@ def field_digests(
             k: ",".join(sorted(v)) for k, v in sorted(cache.declared.items())
         }
     return digests
+
+
+def _uncacheable(task: Task, key: str, err: UnhashableError) -> str:
+    """The digest of field ``key`` of ``task``, whose value has no faithful hash: a fresh
+    nonce. The first such field marks the task (``_uncacheable``) and is logged."""
+    with _mark_lock:
+        first = task._uncacheable is None
+        if first:
+            task._uncacheable = f"{key!r}: {err.leaf}"
+    if first:
+        logger.info(
+            "%s runs uncached, as %s has no faithful hash",
+            type(task).__name__,
+            task._uncacheable,
+        )
+    return UNCACHEABLE_PREFIX + uuid.uuid4().hex
+
+
+def is_uncacheable(record: ty.Mapping[str, ty.Any]) -> bool:
+    """Whether ``record`` holds a field with no faithful hash: its job is never looked
+    up, and its checksum is unique to it"""
+    if "supplied" in record:
+        return False
+    code = record["task"]
+    digests = [
+        *record["inputs"].values(),
+        record["outputs"],
+        code.get("code"),
+        code.get("batched"),
+        code.get("provided"),
+        *code.get("template", {}).get("fields", {}).values(),
+    ]
+    return any(isinstance(d, str) and d.startswith(UNCACHEABLE_PREFIX) for d in digests)
 
 
 def provided_mapping(task: "Task") -> dict[str, str]:

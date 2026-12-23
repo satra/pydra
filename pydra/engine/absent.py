@@ -35,6 +35,7 @@ import contextlib
 import contextvars
 import hashlib
 import typing as ty
+import uuid
 
 import attrs
 
@@ -167,20 +168,25 @@ def is_resolving() -> bool:
 def task_definition(task) -> tuple[str, str]:
     """The task type and the hash of the task's definition without its inputs: its
     executor (as the checksum hashes it, by code or declared version) and its outputs
-    class, as a normal checksum hashes them
+    class, as a normal checksum hashes them; a fresh nonce if either has no faithful hash
+    (see `pydra.utils.identity.is_uncacheable`)
 
     Parameters
     ----------
     task : Task
         The task
     """
-    from pydra.utils.hash import Cache, hash_function
+    from pydra.utils.hash import Cache, UnhashableError, hash_function
+    from pydra.utils.identity import UNCACHEABLE_PREFIX
 
     cache = Cache(code_hash=task._code_hash)
     executor = task._executor_name
-    parts = {"Outputs": hash_function(task.Outputs, cache=cache)}
-    if executor is not None:
-        parts[executor] = hash_function(task._hashed_value(executor), cache=cache)
+    try:
+        parts = {"Outputs": hash_function(task.Outputs, cache=cache)}
+        if executor is not None:
+            parts[executor] = hash_function(task._hashed_value(executor), cache=cache)
+    except UnhashableError:
+        return task._task_type(), UNCACHEABLE_PREFIX + uuid.uuid4().hex
     return task._task_type(), hash_function(sorted(parts.items()))
 
 

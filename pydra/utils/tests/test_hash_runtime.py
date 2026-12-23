@@ -1,4 +1,4 @@
-"""Runtime objects: keyed by type when a task's code reads them, refused as inputs."""
+"""Runtime objects: a task whose inputs or code reach one runs uncached."""
 
 import concurrent.futures
 import contextvars
@@ -17,9 +17,10 @@ import typing as ty
 
 import pytest
 
-from pydra.compose import python
+from pydra.compose import python, workflow
 from pydra.engine.submitter import Submitter
-from pydra.utils.hash import Cache, UnhashableError, hash_function, hash_single
+from pydra.utils.hash import UnhashableError, hash_function
+from pydra.utils.identity import is_uncacheable, record_checksum, task_record
 
 _CV: contextvars.ContextVar = contextvars.ContextVar("cv", default=1)
 _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -54,9 +55,21 @@ def test_task_reading_a_runtime_global_runs(task, out, tmp_path):
     assert result.outputs.out == out
 
 
-def test_runtime_object_as_an_input_is_refused():
-    with pytest.raises(UnhashableError):
-        _ = Echo(x=contextvars.ContextVar("v"))._checksum
+def uncacheable(task) -> bool:
+    return is_uncacheable(task_record(task))
+
+
+def test_a_runtime_object_input_makes_the_task_uncacheable():
+    task = Echo(x=contextvars.ContextVar("v"))
+    assert uncacheable(task)
+    assert task._checksum != task._checksum
+    assert not uncacheable(Echo(x=1))
+    assert Echo(x=1)._checksum == Echo(x=1)._checksum
+
+
+def test_a_task_reading_a_runtime_global_is_uncacheable():
+    assert uncacheable(UsesCV(x=1))
+    assert uncacheable(UsesDB(x=1))
 
 
 def test_multiprocessing_locks_hash_by_type():
@@ -128,7 +141,8 @@ def AboveThreshold(x: float) -> bool:
     return x > CONFIG["threshold"]
 
 
-def test_a_value_beside_a_resource_in_a_global_stays_keyed(tmp_path):
+def test_a_value_beside_a_resource_in_a_global_reruns(tmp_path):
+    assert uncacheable(AboveThreshold(x=0.7))
     cache = tmp_path / "cache"
     try:
         with Submitter(worker="debug", cache_root=cache) as sub:
@@ -240,21 +254,11 @@ def test_a_progress_bar_hashes():
         lambda p: open(p, "rb"),  # noqa: SIM115
     ],
 )
-def test_real_handles_are_refused_as_inputs(make, tmp_path):
+def test_real_handles_make_an_input_uncacheable(make, tmp_path):
     path = tmp_path / "f.bin"
     path.write_bytes(b"x")
-    with make(path) as handle, pytest.raises(UnhashableError):
-        _ = Echo(x=handle)._checksum
-
-
-@python.define
-def EchoCV(x: ty.Any) -> int:
-    return _CV.get()
-
-
-def test_a_value_read_as_a_global_is_still_refused_as_an_input():
-    with pytest.raises(UnhashableError):
-        _ = EchoCV(x=_CV)._checksum
+    with make(path) as handle:
+        assert uncacheable(Echo(x=handle))
 
 
 class Gate:
@@ -269,31 +273,132 @@ class Gate:
         yield b"gate"
 
 
-_GATE = Gate()
-_GATED = (_GATE, contextvars.ContextVar("gated"))
+def test_marking_one_task_uncacheable_leaves_a_concurrent_task_cacheable():
+    gate, records = Gate(), {}
+    cached = Echo(x=gate)
+    thread = threading.Thread(target=lambda: records.update(cached=task_record(cached)))
+    thread.start()
+    try:
+        assert gate.inside.wait(timeout=60)
+        uncached = Echo(x=contextvars.ContextVar("concurrent"))
+        assert uncacheable(uncached)
+    finally:
+        gate.done.set()
+        thread.join(timeout=60)
+    assert not is_uncacheable(records["cached"])
+    assert cached._uncacheable is None
+    assert uncached._uncacheable is not None
+
+
+def test_the_leaf_is_logged_once_at_info(caplog):
+    task = AboveThreshold(x=0.7)
+    with caplog.at_level(logging.INFO, logger="pydra"):
+        task_record(task)
+        task_record(task)
+    logged = [r for r in caplog.records if "runs uncached" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].levelno == logging.INFO
+    message = logged[0].getMessage()
+    assert "'CONFIG'" in message and "builtins.dict -> sqlite3.Connection" in message
 
 
 @python.define
-def UsesGated(x: int) -> int:
-    return x + len(_GATED)
+def Consume(g: ty.Any, log: str) -> int:
+    with open(log, "a") as f:
+        f.write("ran\n")
+    return sum(g)
 
 
-def test_code_walk_leniency_does_not_reach_an_input_hashed_concurrently():
-    outcome = {}
+def test_a_generator_input_runs_uncached_every_time(tmp_path):
+    log = tmp_path / "log"
+    dirs = []
+    for _ in range(2):
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            result = sub(Consume(g=(i for i in range(3)), log=str(log)))
+        assert not result.errored, result.errors
+        assert result.outputs.out == 3
+        dirs.append(result.cache_dir)
+    assert log.read_text().splitlines() == ["ran", "ran"]
+    assert dirs[0] != dirs[1]
 
-    def walk():
-        outcome["walk"] = UsesGated(x=1)._checksum
 
-    thread = threading.Thread(target=walk)
-    thread.start()
-    try:
-        assert _GATE.inside.wait(timeout=60)
-        with pytest.raises(UnhashableError):
-            _ = Echo(x=_GATED[1])._checksum
-    finally:
-        _GATE.done.set()
-        thread.join(timeout=60)
-    assert isinstance(outcome.get("walk"), str)
+def make_reader(path):
+    conn = sqlite3.connect(path, check_same_thread=False)
+
+    @python.define
+    def Read(x: int) -> int:
+        return x + conn.execute("select v from t").fetchone()[0]
+
+    return Read
+
+
+def test_closures_over_different_connections_do_not_share_results(tmp_path):
+    readers = []
+    for name, v in (("a", 10), ("b", 20)):
+        db = sqlite3.connect(tmp_path / f"{name}.db")
+        db.execute("create table t (v int)")
+        db.execute("insert into t values (?)", (v,))
+        db.commit()
+        db.close()
+        readers.append(make_reader(str(tmp_path / f"{name}.db")))
+    outs = []
+    for reader in readers:
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            outs.append(sub(reader(x=1)).outputs.out)
+    assert outs == [11, 21]
+
+
+class Opaque:
+    """A picklable value that declares it has no faithful hash"""
+
+    def __bytes_repr__(self, cache):
+        raise UnhashableError("opaque")
+
+
+@python.define
+def Source(token: ty.Any, log: str) -> int:
+    with open(log, "a") as f:
+        f.write("source\n")
+    return 5
+
+
+@python.define
+def Sink(y: int, log: str) -> int:
+    with open(log, "a") as f:
+        f.write("sink\n")
+    return y + 1
+
+
+@workflow.define(outputs=["out"])
+def SourceToSink(token: ty.Any, log: str) -> int:
+    source = workflow.add(Source(token=token, log=log))
+    sink = workflow.add(Sink(y=source.out, log=log))
+    return sink.out
+
+
+def test_a_task_downstream_of_an_uncached_task_is_served_from_the_cache(tmp_path):
+    assert uncacheable(Source(token=Opaque(), log="x"))
+    log = tmp_path / "log"
+    for _ in range(2):
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            result = sub(SourceToSink(token=Opaque(), log=str(log)))
+        assert not result.errored, result.errors
+        assert result.outputs.out == 6
+    assert log.read_text().splitlines() == ["source", "sink", "source"]
+
+
+def test_an_uncached_task_as_an_input_makes_its_consumer_uncacheable():
+    inner = Echo(x=contextvars.ContextVar("inner"))
+    assert uncacheable(Echo(x=inner))
+    with pytest.raises(UnhashableError, match="runs uncached"):
+        hash_function(inner)
+
+
+def test_an_uncacheable_checksum_differs_from_a_cacheable_one():
+    task = Echo(x=contextvars.ContextVar("v"))
+    record = task_record(task)
+    digest = record["inputs"]["x"]
+    assert digest.startswith("uncacheable:")
+    assert record_checksum(record) != record_checksum(task_record(Echo(x=1)))
 
 
 def test_equal_hash_keys_hash_equal_in_any_order():
@@ -301,9 +406,9 @@ def test_equal_hash_keys_hash_equal_in_any_order():
     assert hash_function({a: 1, b: 2}) == hash_function({b: 2, a: 1})
 
 
-def test_a_leniently_hashed_value_is_not_reused_strictly():
-    cache, var = Cache(), contextvars.ContextVar("memo")
-    with cache.lenient():
-        hash_single(var, cache)
-    with pytest.raises(UnhashableError):
-        hash_single(var, cache)
+def test_the_absent_definition_of_an_uncacheable_task_is_unique():
+    from pydra.engine.absent import task_definition
+
+    kind, first = task_definition(UsesCV(x=1))
+    assert kind == "python" and first.startswith("uncacheable:")
+    assert task_definition(UsesCV(x=1))[1] != first

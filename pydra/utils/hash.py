@@ -319,32 +319,18 @@ class Cache:
     # the objects memoised by ``id`` (here, in ``digests``, and those made while hashing),
     # kept so that no id is reused for another object while the cache lives
     keepalive: ty.List[ty.Any] = attrs.field(factory=list, repr=False)
-    # while set (see `lenient`), a value with no faithful representation is hashed as
-    # ``unhashable:{type}`` instead of raising `UnhashableError`; memoised apart
-    is_lenient: bool = attrs.field(default=False, init=False)
-    _lenient_hashes: dict[int, Hash] = attrs.field(factory=dict, init=False)
-
-    @contextlib.contextmanager
-    def lenient(self) -> Iterator[None]:
-        """Hash the values a task's code reads: an unhashable leaf is keyed by its type"""
-        previous, self.is_lenient = self.is_lenient, True
-        try:
-            yield
-        finally:
-            self.is_lenient = previous
-
-    @property
-    def _memo(self) -> dict[int, Hash]:
-        return self._lenient_hashes if self.is_lenient else self._hashes
 
     def __getitem__(self, object_id: int) -> Hash:
-        return self._memo[object_id]
+        return self._hashes[object_id]
 
     def __setitem__(self, object_id: int, hsh: Hash):
-        self._memo[object_id] = hsh
+        self._hashes[object_id] = hsh
+
+    def __delitem__(self, object_id: int):
+        del self._hashes[object_id]
 
     def __contains__(self, object_id):
-        return object_id in self._memo
+        return object_id in self._hashes
 
 
 def hash_function(obj, **kwargs):
@@ -431,7 +417,7 @@ def hash_single(obj: object, cache: Cache) -> Hash:
                 the first bytes chunk from the bytes_repr iterator, passed if the first
                 chunk wasn't a local cache key
             """
-            h = _hasher()
+            h = blake2b(digest_size=16, person=b"pydra-hash")
             # We want to use the first chunk that was popped to check for a cache-key
             # if present
             if first is not None:
@@ -462,19 +448,13 @@ def hash_single(obj: object, cache: Cache) -> Hash:
                 # object, passing the first chunk to the `calc_hash` function so it can
                 # be included in the hash calculation
                 hsh = calc_hash(first=first)
-        except UnhashableError:
-            if not cache.is_lenient:
-                raise
-            h = _hasher()
-            h.update(f"unhashable:{_qualified_name(type(obj))}".encode())
-            hsh = Hash(h.digest())
+        except UnhashableError as err:
+            del cache[objid]  # no placeholder left for a later value holding obj
+            err.reached(obj)
+            raise
         logger.debug("Hash of %s object is %s", obj, hsh)
         cache[objid] = hsh
     return cache[objid]
-
-
-def _hasher() -> "blake2b":
-    return blake2b(digest_size=16, person=b"pydra-hash")
 
 
 @runtime_checkable
@@ -532,7 +512,25 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
 
 
 class UnhashableError(TypeError):
-    """A value pydra has no faithful byte representation for"""
+    """A value pydra has no faithful byte representation for. ``path`` is the types
+    of the values the hash reached it through, outermost first, ending with its own;
+    ``where`` names the reference of task code that read it, if any."""
+
+    def __init__(self, *args: ty.Any):
+        super().__init__(*args)
+        self.path: list[str] = []
+        self.where: str | None = None
+
+    def reached(self, obj: object) -> None:
+        """Record that the hash reached the unhashable value through ``obj``"""
+        if self.where is None:
+            self.path.insert(0, _qualified_name(type(obj)))
+
+    @property
+    def leaf(self) -> str:
+        """Where the unhashable value is and its type"""
+        path = " -> ".join(self.path)
+        return f"{self.where}: {path}" if self.where else path
 
 
 def _bytes_repr_reduced(obj: object, cache: Cache) -> Iterator[bytes]:
@@ -2332,8 +2330,7 @@ class _CodeWalk:
     * a task class by its hash, or by the qualified name of its function if that is
       library code;
     * any other value by the ordinary value rules, and the type of a user-class
-      instance as a reference; a part of it with no faithful representation (a
-      connection, a ``ContextVar``) by its type (see `Cache.lenient`).
+      instance as a reference.
 
     With a declared `version`, the code of every definition is left out and the
     function's is replaced by its qualified name and the version; the references are
@@ -2445,12 +2442,13 @@ class _CodeWalk:
 
     def reference(self, name: str, value: ty.Any, reader: ty.Any) -> bytes:
         try:
-            with self.cache.lenient():
-                return self.serialize(value, name.rpartition(":")[2].split(".")[-1])
+            return self.serialize(value, name.rpartition(":")[2].split(".")[-1])
         except Exception as e:
             kind, _, var = name.rpartition(":")
             verb = "captured" if kind.endswith("closure") else "read"
             what = "class" if isinstance(reader, type) else "function"
+            if isinstance(e, UnhashableError) and e.where is None:
+                e.where = f"{var!r}, {verb} by {what} {reader.__qualname__!r}"
             add_exc_note(
                 e,
                 f"in {var!r}, {verb} by {what} {reader.__qualname__!r}; pass it as an "

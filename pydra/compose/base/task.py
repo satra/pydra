@@ -192,6 +192,9 @@ class Task(ty.Generic[OutputsType]):
     # job is unpickled, None in the submitting process. A digest is used only while its
     # field still holds that same object; a ``Result`` does not pickle them.
     _carried = attrs.field(default=None, init=False, eq=False, repr=False)
+    # the first field found with no faithful hash, and where in it (the task runs uncached;
+    # see `pydra.utils.identity.is_uncacheable`), None if there is none
+    _uncacheable = attrs.field(default=None, init=False, eq=False, repr=False)
 
     RESERVED_FIELD_NAMES = ("split", "combine")
     BASE_ATTRS = ()
@@ -597,14 +600,20 @@ class Task(ty.Generic[OutputsType]):
     def _hash_changes(self, recorded: ty.Mapping[str, str]) -> list[str]:
         """The inputs a worker hashes again (see `pydra.utils.identity.rehashed_in_worker`)
         whose digest is no longer the one in ``recorded``, the ``inputs`` of the identity
-        record of the job that runs the task"""
-        from pydra.utils.identity import input_digest, rehashed_in_worker
+        record of the job that runs the task; a field with no faithful hash is not one
+        """
+        from pydra.utils.identity import (
+            UNCACHEABLE_PREFIX,
+            input_digest,
+            rehashed_in_worker,
+        )
 
         cache = Cache(code_hash=self._code_hash)
         return [
             field.name
             for field in get_fields(self)
             if field.name in recorded
+            and not recorded[field.name].startswith(UNCACHEABLE_PREFIX)
             and rehashed_in_worker(field, value := getattr(self, field.name))
             and input_digest(field.name, value, cache) != recorded[field.name]
         ]
@@ -791,7 +800,16 @@ def bytes_repr_task(obj: Task, cache: Cache) -> ty.Iterator[bytes]:
     else:
         # the task's own checksum: its record without the job's fields, so the command
         # template and a declared version are in it (RFC 0004 section 3.1)
-        checksum = obj._checksum
+        from pydra.utils.hash import UnhashableError
+        from pydra.utils.identity import is_uncacheable, record_checksum, task_record
+
+        record = task_record(obj)
+        if is_uncacheable(record):
+            raise UnhashableError(
+                f"{type(obj).__name__} runs uncached, as {obj._uncacheable} has no "
+                "faithful hash"
+            )
+        checksum = record_checksum(record)
         cache.modules |= obj._code_modules or set()
         cache.refs |= set(obj._code_refs or ())
         for name, digests in (obj._declared_code or {}).items():

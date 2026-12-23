@@ -129,18 +129,20 @@ values it reads are hashed again each time. Globals are read when the job is sub
 so rebinding a name in a notebook changes the hash. The hash is only computed in the
 submitting process and carried with the job, so workers never recompute it.
 
-Resources read by task code
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Values with no faithful hash
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A value that task code reads and that has no content to hash, such as a database
-connection, a pool, a ``ContextVar`` or an open file, is keyed by its type only. The values
-beside it, such as the other entries of a configuration ``dict`` that holds a connection,
-stay keyed by value. Two tasks reading different resources of the same type therefore
-share a cache key: a closure over ``sqlite3.connect("a.db")`` and one over
-``sqlite3.connect("b.db")`` reuse each other's results. Pass the resource's path or URL as
-an input, or give the task ``checksum=``. Passed as inputs, the same values are refused
-with :class:`~pydra.utils.hash.UnhashableError`; a standard stream or a logger is hashed by
-its name, and a log handler by its type and level.
+A task whose inputs, or the values its code reads, hold something with no faithful hash
+(a generator, an open file or socket, a ``ContextVar``, a database connection, an event
+loop, an executor) runs uncached: it is never looked up, its checksum carries a fresh
+nonce, so it runs every time in a directory of its own, and the first such value is
+logged at ``INFO`` with the path to it and its type. A task that consumes its outputs
+hashes them by value, as any other, and is cached. Two closures over connections to
+different databases therefore never share a result. To cache such a task, pass what
+identifies the resource (its path or URL) as an input and open it inside the task, or
+give the task ``checksum=``. Loggers, the standard streams and log handlers are not of
+this kind: a logger or a stream is hashed by its name, and a handler by its type and
+level.
 
 
 Declared versions

@@ -11,7 +11,7 @@ from pydra.compose.base import Task, Outputs
 from pydra.engine.graph import DiGraph, INPUTS_NODE_NAME, OUTPUTS_NODE_NAME
 from pydra.engine import state
 from pydra.engine.lazy import LazyField, LazyInField, LazyOutField
-from pydra.utils.hash import hash_function, Cache
+from pydra.utils.hash import hash_function, Cache, UnhashableError
 from pydra.engine.state import State
 from pydra.engine.node import Node, check_gate
 from pydra.engine.hooks import (
@@ -107,12 +107,15 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
         non_lazy_keys = frozenset(non_lazy_vals)
         hash_cache = Cache()  # share the hash cache to avoid recalculations
         # versioned nodes hash by their versions, so the code they declare is added
-        non_lazy_hash = hash_function(non_lazy_vals, cache=hash_cache) + _declared(
-            hash_cache
-        )
+        try:
+            non_lazy_hash = hash_function(non_lazy_vals, cache=hash_cache) + _declared(
+                hash_cache
+            )
+        except UnhashableError:  # an input with no faithful hash: built afresh
+            non_lazy_hash = None
         # Check for same non-lazy inputs
         cached_tasks = cls._constructed_cache.get(type(task))
-        if cached_tasks is not None:
+        if cached_tasks is not None and non_lazy_hash is not None:
             if (
                 non_lazy_keys in cached_tasks
                 and non_lazy_hash in cached_tasks[non_lazy_keys]
@@ -195,7 +198,7 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
                     f"Expected outputs {unset_outputs} to be set by the "
                     f"constructor of {workflow!r}"
                 )
-        if not dont_cache:
+        if not dont_cache and non_lazy_hash is not None:
             cls._constructed_cache.setdefault(type(task), defaultdict(dict))[
                 non_lazy_keys
             ][non_lazy_hash] = workflow

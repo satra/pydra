@@ -15,6 +15,7 @@ import cloudpickle as cp
 from pydra.compose.base import Task
 from pydra.utils.identity import (
     is_deferred,
+    is_uncacheable,
     job_record,
     record_checksum,
 )
@@ -511,6 +512,13 @@ class Job(ty.Generic[TaskType]):
         return is_deferred(self.record)
 
     @property
+    def uncacheable(self) -> bool:
+        """Whether the job's record holds a field with no faithful hash
+        (`pydra.utils.identity.is_uncacheable`): it is never looked up, and its checksum,
+        so its run directory, is its own"""
+        return is_uncacheable(self.record)
+
+    @property
     def record(self) -> dict[str, ty.Any]:
         """The identity record the job's checksum is the digest of (see
         `pydra.utils.identity.job_record`), built once in the submitting process and
@@ -790,8 +798,8 @@ class Job(ty.Generic[TaskType]):
         section 5.3).
         A work directory's ``_committed.json`` is the outcome of an earlier run and is
         never served to a new one. A deferred workflow job (`deferred`) is never served
-        whole."""
-        if is_workflow(self.task) and self.deferred:
+        whole, and an `uncacheable` job never served."""
+        if (is_workflow(self.task) and self.deferred) or self.uncacheable:
             return None
         if self.store.finds:
             if looked_up and not lease.exclusive:
