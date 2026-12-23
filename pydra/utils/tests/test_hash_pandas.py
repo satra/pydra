@@ -1,5 +1,6 @@
 """The ``py@1`` hash of a pandas value keys its dtype, labels and values."""
 
+import copy
 import subprocess
 import sys
 
@@ -59,3 +60,24 @@ def test_a_serializer_on_a_pandas_base_class_is_kept():
         "assert b''.join(bytes_repr(pd.Series([1]), Cache())) == b'mine'\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        (pd.Timestamp("2020-01-01"), pd.Timestamp("2021-01-01")),
+        (pd.Timestamp("2020-01-01", tz="UTC"), pd.Timestamp("2020-01-01", tz="CET")),
+        (pd.Timedelta(1), pd.Timedelta(2)),
+        (
+            pd.Series([pd.Timestamp("2020-01-01"), "x"], dtype=object),
+            pd.Series([pd.Timestamp("2021-01-01"), "x"], dtype=object),
+        ),
+        (
+            pd.Series([pd.Timedelta(1), "x"], dtype=object),
+            pd.Series([pd.Timedelta(2), "x"], dtype=object),
+        ),
+    ],
+)
+def test_pandas_scalars_hash_by_value(a, b):
+    assert hash_function(a) != hash_function(b)
+    assert hash_function(a) == hash_function(copy.copy(a))

@@ -2,6 +2,7 @@
 
 import builtins
 import contextlib
+import copyreg
 import dataclasses
 import json
 import sys
@@ -148,6 +149,7 @@ __all__ = (
     "Cache",
     "bytes_repr_mapping_contents",
     "bytes_repr_sequence_contents",
+    "UnhashableError",
 )
 
 Hash = NewType("Hash", bytes)
@@ -483,6 +485,10 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
         dct = attrs.asdict(obj, recurse=False, filter=hashed_attribute)
     elif hasattr(obj, "__slots__") and obj.__slots__ is not None:
         dct = {attr: getattr(obj, attr) for attr in obj.__slots__}
+    elif not getattr(obj, "__dict__", None):
+        yield from _bytes_repr_reduced(obj, cache)
+        yield b"}"
+        return
     else:
 
         def is_special_or_method(n: str):
@@ -490,12 +496,42 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
                 getattr(obj, n)
             )
 
-        try:
-            dct = {n: v for n, v in obj.__dict__.items() if not is_special_or_method(n)}
-        except AttributeError:
-            dct = {n: getattr(obj, n) for n in dir(obj) if not is_special_or_method(n)}
+        dct = {n: v for n, v in obj.__dict__.items() if not is_special_or_method(n)}
     yield from bytes_repr_mapping_contents(dct, cache)
     yield b"}"
+
+
+class UnhashableError(TypeError):
+    """A value pydra has no faithful byte representation for"""
+
+
+def _bytes_repr_reduced(obj: object, cache: Cache) -> Iterator[bytes]:
+    """An object with no ``__slots__`` and an absent or empty ``__dict__``, as pickle
+    reduces it (`copyreg.dispatch_table`, else ``__reduce_ex__(4)``): the
+    reconstructor by qualified name, then its arguments, state and items"""
+    reducer = copyreg.dispatch_table.get(type(obj))
+    try:
+        reduced = reducer(obj) if reducer is not None else obj.__reduce_ex__(4)
+    except Exception as err:
+        raise UnhashableError(
+            f"cannot hash {type(obj).__module__}.{type(obj).__qualname__}: it has no "
+            "attributes and cannot be pickled; register a serializer for it"
+        ) from err
+    if isinstance(reduced, str):
+        yield f"global:{reduced}".encode()
+        return
+    func, args, *rest = reduced
+    state, items, dict_items = (rest + [None, None, None])[:3]
+    yield from bytes_repr_sequence_contents(
+        [
+            _qualified_name(func),
+            args,
+            state,
+            None if items is None else list(items),
+            None if dict_items is None else list(dict_items),
+        ],
+        cache,
+    )
 
 
 register_serializer = bytes_repr.register
@@ -564,10 +600,17 @@ def bytes_repr_pathlike(obj: os.PathLike, cache: Cache) -> Iterator[bytes]:
     yield b'{"$path":' + json.dumps(text, ensure_ascii=False).encode() + b"}"
 
 
+@register_serializer(bytes)
+@register_serializer(bytearray)
+def bytes_repr_bytes(obj: bytes | bytearray, cache: Cache) -> Iterator[bytes]:
+    yield f"{type(obj).__name__}:{len(obj)}:".encode()
+    yield bytes(obj)
+
+
 @register_serializer
-def bytes_repr_bytes(obj: bytes, cache: Cache) -> Iterator[bytes]:
-    yield f"bytes:{len(obj)}:".encode()
-    yield obj
+def bytes_repr_memoryview(obj: memoryview, cache: Cache) -> Iterator[bytes]:
+    yield f"memoryview:{obj.format}:{obj.shape}:".encode()
+    yield from bytes_repr_bytes(obj.tobytes(), cache)
 
 
 @register_serializer
