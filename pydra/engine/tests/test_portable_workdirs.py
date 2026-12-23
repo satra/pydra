@@ -47,6 +47,7 @@ from .test_portable_store import (
     _work_under,
     entry_path,
     make,
+    make_v2,
     posix_only,
     publish,
     staging_names,
@@ -1209,3 +1210,30 @@ def test_read_committed_of_named_outputs(tmp_path, monkeypatch):
         assert raised.value.errno == errno.ESTALE
         kept, result = _unencodable_commit(store, sub, tmp_path / "marker")
         assert store.read_committed(kept, result.committed, outputs=()).outputs.out == 7
+
+
+class _Opaque:
+    def __bytes_repr__(self, cache):
+        from pydra.utils.hash import UnhashableError
+
+        raise UnhashableError("opaque")
+
+
+@python.define
+def _Token(t: ty.Any, a: int) -> int:
+    return a
+
+
+def test_collect_evicts_old_uncached_entries_only(tmp_path, skew):  # noqa: F811
+    store = make_v2(tmp_path, policy=StorePolicy(ages=StoreAges(work=100)))
+    _, sub = portable_submitter(tmp_path, store=store)
+    with sub:
+        old = sub(_Token(t=_Opaque(), a=1)).cache_dir
+        young = sub(_Token(t=_Opaque(), a=2)).cache_dir
+        kept = sub(_Inc(a=1)).cache_dir
+    for entry, seconds in ((old, 200), (kept, 200), (young, 10)):
+        for p in (*entry.rglob("*"), entry):
+            age(p, seconds)
+    report = store.collect()
+    assert not old.exists() and str(old) in report.removed
+    assert young.exists() and kept.exists()

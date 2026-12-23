@@ -1244,8 +1244,6 @@ def find_before_dispatch(
     ``(None, False)`` when there is nothing at the address or the store cannot be read
     (the job is then looked up under its lease)."""
     try:
-        if job.uncacheable:
-            return None, False
         if lookup or store.present(job):
             return store.find(job, outputs=outputs), True
         return None, False
@@ -1817,7 +1815,7 @@ class GraphRunner:
             return
         job.rerun = self._inner_rerun
         checked = False
-        if job.deferred or job.uncacheable:
+        if job.deferred:
             pass  # never served whole: expanded, each node looked up under its own key
         elif not job.rerun and self.store.finds:
             # RFC 0002 section 3.1: the store check by ``find(job)``, before the lease;
@@ -1870,7 +1868,7 @@ class GraphRunner:
             return
         job = frame.job
         rerun = self.rerun if frame.parent is None else job.rerun
-        if not rerun and not frame.checked and not job.deferred and not job.uncacheable:
+        if not rerun and not frame.checked and not job.deferred:
             try:
                 result = self._stored_workflow(job)
             except Exception as exc:

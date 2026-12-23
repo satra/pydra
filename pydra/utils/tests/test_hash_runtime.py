@@ -412,3 +412,77 @@ def test_the_absent_definition_of_an_uncacheable_task_is_unique():
     kind, first = task_definition(UsesCV(x=1))
     assert kind == "python" and first.startswith("uncacheable:")
     assert task_definition(UsesCV(x=1))[1] != first
+
+
+@python.define
+def ReadValue(conn: ty.Any, log: str) -> int:
+    with open(log, "a") as f:
+        f.write("read\n")
+    return conn.execute("select v from t").fetchone()[0]
+
+
+@workflow.define(outputs=["out"])
+def ReadDb(db: str, log: str) -> int:
+    read = workflow.add(
+        ReadValue(conn=sqlite3.connect(db, check_same_thread=False), log=log)
+    )
+    return read.out
+
+
+def test_a_workflow_holding_an_uncached_node_is_not_served_whole(tmp_path):
+    db, log = tmp_path / "v.db", tmp_path / "log"
+    conn = sqlite3.connect(db)
+    conn.execute("create table t (v int)")
+    conn.execute("insert into t values (1)")
+    conn.commit()
+    outs = []
+    for value in (1, 2):
+        conn.execute("update t set v = ?", (value,))
+        conn.commit()
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            result = sub(ReadDb(db=str(db), log=str(log)))
+        assert not result.errored, result.errors
+        outs.append(result.outputs.out)
+    conn.close()
+    assert outs == [1, 2]
+    assert log.read_text().splitlines() == ["read", "read"]
+
+
+@python.define(outputs=["x", "done"])
+def Settle(x: int, token: ty.Any) -> tuple[int, bool]:
+    return min(x + 1, 3), False
+
+
+@python.define(outputs=["x", "done"])
+def SettlePlain(x: int) -> tuple[int, bool]:
+    return min(x + 1, 3), False
+
+
+def test_an_uncached_loop_body_stops_at_its_fixed_point(tmp_path):
+    outs = []
+    for task in (
+        workflow.loop(SettlePlain, until="done", max_rounds=20)(x=0),
+        workflow.loop(Settle, until="done", max_rounds=20)(x=0, token=Opaque()),
+    ):
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            result = sub(task)
+        assert not result.errored, result.errors
+        outs.append((result.outputs.x, result.outputs.rounds, result.outputs.stopped))
+    assert outs[1] == outs[0]
+    assert outs[0][2] == "cycle"
+
+
+def test_the_same_uncacheable_task_submitted_twice_runs_twice(tmp_path):
+    log = tmp_path / "log"
+    task = Source(token=Opaque(), log=str(log))
+    for _ in range(2):
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            assert sub(task).outputs.out == 5
+    assert log.read_text().splitlines() == ["source", "source"]
+
+
+def test_tasks_whose_code_reads_an_unhashable_global_compare_by_identity():
+    task = same = UsesCV(x=1)
+    assert task == same
+    assert task != UsesCV(x=1)
+    assert Echo(x=1) == Echo(x=1)

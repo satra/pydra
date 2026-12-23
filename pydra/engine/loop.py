@@ -204,7 +204,8 @@ def read_until(frame: "_Frame") -> ty.Any:
 def decide(loop: LoopState, until: ty.Any, checksum: str) -> str | None:
     """Why the loop ends after its newest round, None if another round follows. The
     tests are taken in order: an ``Absent`` until, a true until, a round whose checksum
-    an earlier round of the loop had (under ``index=None`` the loop's state repeats from
+    (`Job.repeat_checksum`, without the nonces of values with no faithful hash) an earlier
+    round of the loop had (under ``index=None`` the loop's state repeats from
     there, so until can never become true; a fixed point is the cycle of length one),
     and ``max_rounds``"""
     from pydra.engine.absent import Absent
@@ -286,7 +287,7 @@ def advance(runner: "GraphRunner", frame: "_Frame") -> None:
         runner._fail_loop(frame, exc)
         return
     loop.until = until
-    checksum = last.job(None).checksum
+    checksum = last.job(None).repeat_checksum
     stopped = decide(loop, until, checksum)
     if stopped is not None:
         runner._close_loop(frame, stopped)

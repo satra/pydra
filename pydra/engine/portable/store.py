@@ -1569,9 +1569,12 @@ class PortableStore(ResultStore):
         staging directory at least once per quarter of ``ages.staging``. The walk visits every shard
         and container directory.
 
-        An entry is never removed, and nothing outside those names is read or touched (sidecars
-        included). Each object is claimed with a rename to an inode-derived ``gc-`` name before it
-        is removed, so a mover that put it back first wins and two collectors do not both remove it.
+        An entry is removed only if its key record runs uncached
+        (`pydra.utils.identity.is_uncacheable`, so no lookup can reach it) and it is older than
+        ``ages.work``: it is quarantined, as `evict` does. Nothing outside those names is read
+        or touched (sidecars included). Each object is claimed with a rename to an inode-derived
+        ``gc-`` name before it is removed, so a mover that put it back first wins and two
+        collectors do not both remove it.
 
         A default work directory (``<root>/work/<name>``, never one the caller's ``work_dir``
         names) is removed once it and everything directly in it, ``_committed.json`` included, is
@@ -1627,7 +1630,58 @@ class PortableStore(ResultStore):
                                     or aside.fullmatch(e.name)
                                 ):
                                     self._sweep(holder, e, ages.quarantine, now, report)
+                                elif FINGERPRINT.fullmatch(e.name):
+                                    self._collect_uncached(
+                                        root,
+                                        holder,
+                                        cdir.name,
+                                        e.name,
+                                        ages.work,
+                                        now,
+                                        report,
+                                    )
         return report
+
+    def _collect_uncached(
+        self,
+        root: StorageDir,
+        holder: StorageDir,
+        cdir: str,
+        name: str,
+        age: float,
+        now: float,
+        report: CollectReport,
+    ) -> None:
+        """Quarantine the entry ``name`` of ``cdir`` if its key record runs uncached and it
+        is older than ``age``"""
+        from pydra.utils.identity import is_uncacheable
+
+        try:
+            if now - _last_change(holder.lstat(name)) < age:
+                return
+            with holder.child(name) as held:
+                stored = self.format.read(
+                    held,
+                    self._checksum_of(held, cdir),
+                    name,
+                    None,
+                    self.trust,
+                    root=root,
+                )
+        except (
+            OSError,
+            WrongKindError,
+            CorruptEntry,
+            EntryFormatUnknown,
+            EntryNotTrusted,
+        ):
+            return
+        if not isinstance(stored.key, ty.Mapping) or not is_uncacheable(stored.key):
+            return
+        ref = EntryRef(self.path, cdir, name)
+        self._evict(root, ref, stored.digest)
+        self._forget_audit(root, ref)
+        report.removed.append(os.path.join(holder.path, name))
 
     def _collect_work(
         self, root: StorageDir, age: float, now: float, report: CollectReport

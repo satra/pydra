@@ -7,7 +7,7 @@ import attrs.validators
 from pydra.utils.typing import is_optional, is_fileset_or_union, is_truthy_falsy
 from pydra.utils.general import get_fields
 from pydra.utils.typing import StateArray, is_lazy
-from pydra.utils.hash import hash_function, _display_equal
+from pydra.utils.hash import UnhashableError, hash_function, _display_equal
 import os
 import types
 import itertools
@@ -469,7 +469,16 @@ class Task(ty.Generic[OutputsType]):
         )
 
     def __eq__(self, other: ty.Any) -> bool:
-        """Check if two tasks are equal"""
+        """Check if two tasks are equal; a task with no faithful hash (see
+        `pydra.utils.identity.is_uncacheable`) only to itself"""
+        if other is self:
+            return True
+        try:
+            return self._equal(other)
+        except UnhashableError:
+            return False
+
+    def _equal(self, other: ty.Any) -> bool:
         values = attrs.asdict(self, recurse=False)
         if not isinstance(other, Task):
             return False

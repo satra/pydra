@@ -1817,7 +1817,7 @@ class Worker:
         if job is None:
             with contextlib.suppress(Exception):
                 job = read_payload(self.codec, entry.payload, self.store)
-        if job is None or job.store is None or not job.store.finds or job.uncacheable:
+        if job is None or job.store is None or not job.store.finds:
             return Served.MISS
         try:
             result = job.accept_found(job.store.find(job, outputs=()))

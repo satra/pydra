@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import threading
 import typing as ty
 import uuid
@@ -80,6 +81,7 @@ logger = logging.getLogger("pydra")
 # The digest of a field with no faithful hash: this prefix and a nonce drawn for each record,
 # so the record is never equal to another (see `is_uncacheable`)
 UNCACHEABLE_PREFIX = "uncacheable:"
+_UNCACHEABLE_RE = re.compile(re.escape(UNCACHEABLE_PREFIX) + "[0-9a-f]{32}")
 _mark_lock = threading.Lock()
 
 # The digests of the providers of a task's provided fields and of its batched callable,
@@ -198,21 +200,38 @@ def _uncacheable(task: Task, key: str, err: UnhashableError) -> str:
     return UNCACHEABLE_PREFIX + uuid.uuid4().hex
 
 
+def without_nonces(value: ty.Any) -> ty.Any:
+    """``value`` (a record, or a part of one) with each uncacheable digest replaced by
+    the bare prefix: what repeats when the values with a faithful hash repeat"""
+    if isinstance(value, str):
+        return UNCACHEABLE_PREFIX if _UNCACHEABLE_RE.fullmatch(value) else value
+    if isinstance(value, ty.Mapping):
+        return {k: without_nonces(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_nonces(v) for v in value]
+    return value
+
+
 def is_uncacheable(record: ty.Mapping[str, ty.Any]) -> bool:
-    """Whether ``record`` holds a field with no faithful hash: its job is never looked
-    up, and its checksum is unique to it"""
-    if "supplied" in record:
-        return False
-    code = record["task"]
-    digests = [
-        *record["inputs"].values(),
-        record["outputs"],
-        code.get("code"),
-        code.get("batched"),
-        code.get("provided"),
-        *code.get("template", {}).get("fields", {}).values(),
-    ]
-    return any(isinstance(d, str) and d.startswith(UNCACHEABLE_PREFIX) for d in digests)
+    """Whether ``record`` holds, at any depth, the digest of a field with no faithful
+    hash: its checksum is unique to it, so it is never served"""
+    return without_nonces(record) != record
+
+
+def holds_unhashable(task: Task) -> bool:
+    """Whether the code of ``task``, or an input that holds no lazy value, has no
+    faithful hash"""
+    from pydra.engine.lazy import holds_lazy
+
+    cache = Cache(code_hash=task._code_hash)
+    for value in task._checksum_inputs().values():
+        if holds_lazy(value):
+            continue
+        try:
+            hash_function(value, cache=cache)
+        except UnhashableError:
+            return True
+    return False
 
 
 def provided_mapping(task: "Task") -> dict[str, str]:
@@ -398,7 +417,10 @@ def workflow_nodes(task: "Task", submitter: ty.Any) -> "Record | str":
     own ``nodes``. Other nodes are left out. A node is `DEFERRED` when its run facts cannot be
     known at keying (a nested workflow with a lazy input or a splitter, an unresolved environment
     or tool version, or facts that raise), and the whole ``nodes`` when the workflow cannot be
-    constructed; the error is then raised when that job is keyed, run or expanded."""
+    constructed; the error is then raised when that job is keyed, run or expanded. A node whose
+    code or concrete input has no faithful hash (`holds_unhashable`) is a fresh nonce, so the
+    workflow runs uncached (`is_uncacheable`) and each node is looked up under its own key.
+    """
     from pydra.compose.shell.task import Task as ShellTask
     from pydra.engine.job import resolve_reference
     from pydra.utils.general import attrs_values, is_workflow
@@ -412,7 +434,9 @@ def workflow_nodes(task: "Task", submitter: ty.Any) -> "Record | str":
     for node in constructed.nodes:
         node_task = node._task
         try:
-            if is_workflow(node_task):
+            if holds_unhashable(node_task):
+                nodes[node.name] = UNCACHEABLE_PREFIX + uuid.uuid4().hex
+            elif is_workflow(node_task):
                 if node_task._splitter or any(
                     holds_lazy(v) for v in attrs_values(node_task).values()
                 ):

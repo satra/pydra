@@ -136,8 +136,12 @@ A task whose inputs, or the values its code reads, hold something with no faithf
 (a generator, an open file or socket, a ``ContextVar``, a database connection, an event
 loop, an executor) runs uncached: it is never looked up, its checksum carries a fresh
 nonce, so it runs every time in a directory of its own, and the first such value is
-logged at ``INFO`` with the path to it and its type. A task that consumes its outputs
-hashes them by value, as any other, and is cached. Two closures over connections to
+logged at ``INFO`` with the path to it and its type. A workflow with such a node, even
+one its constructor makes, runs uncached too, and each of its nodes is looked up under its
+own key. A loop whose body runs uncached still stops at a round that repeats an earlier one
+in its other values. A task that consumes its outputs hashes them by value, as any other,
+and is cached. ``PortableStore.collect`` removes the entry of an uncached run once it is
+older than ``ages.work``; a ``PickleStore`` keeps it. Two closures over connections to
 different databases therefore never share a result. To cache such a task, pass what
 identifies the resource (its path or URL) as an input and open it inside the task, or
 give the task ``checksum=``. Loggers, the standard streams and log handlers are not of

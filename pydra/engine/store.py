@@ -612,7 +612,9 @@ class ResultStore(ty.Protocol):
 
 
 class PickleStore(ResultStore):
-    """Results pickled into ``<cache_root>/<checksum>/<context key>/_result.pklz``.
+    """Results pickled into ``<cache_root>/<checksum>/<context key>/_result.pklz``. The
+    slot of a job that runs uncached (`pydra.utils.identity.is_uncacheable`) is kept, never
+    collected.
 
     Looking up a result unpickles its files, so ``cache_root`` and every entry of
     ``readonly_caches`` trust everyone who can write to them with code execution as the
