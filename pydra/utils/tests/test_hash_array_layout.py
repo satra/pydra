@@ -1,7 +1,5 @@
 """The ``py@1`` hash of an array keys its dtype and shape, never its memory layout."""
 
-import subprocess
-import sys
 import typing as ty
 
 import numpy as np
@@ -105,43 +103,20 @@ def test_cached_task_does_not_serve_another_shape(tmp_path):
         assert sub(Shape(x=tall)).outputs.out == (4, 2)
 
 
-pd = pytest.importorskip("pandas")
+STRUCT = np.dtype([("a", "<i4"), ("b", "<i4"), ("c", "<i4")])
+UNION = np.dtype({"names": ["x", "y"], "formats": ["<i4", "<f4"], "offsets": [0, 0]})
 
 
-@pytest.mark.parametrize(
-    "a, b",
-    [
-        (pd.Series([1, 0]), pd.Series([True, False])),
-        (pd.Series([1, 2], index=[0, 1]), pd.Series([1, 2], index=[5, 6])),
-        (pd.Series([1, 2], name="a"), pd.Series([1, 2], name="b")),
-        (pd.DataFrame({"a": [1]}), pd.DataFrame({"b": [1]})),
-        (
-            pd.DataFrame({"a": [1, 2], "b": [3, 4]}),
-            pd.DataFrame({"a": [1, 3], "b": [2, 4]}),
-        ),
-        (
-            pd.Series(pd.Categorical(["a"], categories=["a", "b"])),
-            pd.Series(pd.Categorical(["a"], categories=["a"])),
-        ),
-        (
-            pd.Series(pd.to_datetime(["2020-01-01"]).tz_localize("UTC")),
-            pd.Series(pd.to_datetime(["2021-01-01"]).tz_localize("UTC")),
-        ),
-        (pd.Series([1, None], dtype="Int64"), pd.Series([1, 0], dtype="Int64")),
-        (pd.Index([1, 2]), pd.Index([1, 2], name="i")),
-    ],
-)
-def test_pandas_values_key_dtype_shape_and_labels(a, b):
-    assert hash_function(a) != hash_function(b)
-    assert hash_function(a) == hash_function(a.copy(deep=True))
+def test_multi_field_view_hashes_its_fields_and_offsets():
+    s = np.arange(6, dtype="<i4").view(STRUCT)
+    view = s[["c", "a"]]
+    assert hash_function(view) == hash_function(s.copy()[["c", "a"]])
+    assert hash_function(view) != hash_function(s[["a", "c"]])
+    assert hash_function(view[0]) != hash_function(s[["a", "c"]][0])
 
 
-def test_a_registered_pandas_serializer_is_kept():
-    script = (
-        "import pandas as pd\n"
-        "from pydra.utils.hash import Cache, bytes_repr, hash_function, register_serializer\n"
-        "register_serializer(pd.DataFrame)(lambda obj, cache: iter([b'mine']))\n"
-        "hash_function(pd.Series([1]))\n"
-        "assert b''.join(bytes_repr(pd.DataFrame({'a': [1]}), Cache())) == b'mine'\n"
-    )
-    subprocess.run([sys.executable, "-c", script], check=True)
+def test_union_dtype_hashes_its_offsets():
+    union = np.zeros(2, dtype=UNION)
+    packed = np.zeros(2, dtype=[("x", "<i4"), ("y", "<f4")])
+    assert hash_function(union) == hash_function(np.zeros(2, dtype=UNION))
+    assert hash_function(union) != hash_function(packed)

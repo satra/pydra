@@ -90,7 +90,7 @@ def test_nested_reference_array_golden():
     assert digest({"k": [a]}) == GOLDEN_STRUCTURED
 
 
-GOLDEN_STRUCTURED = "py@1:f4c7dafce0ddf63d87d43c59f3c60996"
+GOLDEN_STRUCTURED = "py@1:25be1c80a72173f64481642b0759437c"
 
 
 def test_shared_cache_keeps_the_element_temporaries_alive():

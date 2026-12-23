@@ -2833,13 +2833,29 @@ def bytes_repr_sequence_contents(seq: Sequence, cache: Cache) -> Iterator[bytes]
 
 if HAVE_NUMPY:
 
+    def _dtype_key(dtype: numpy.dtype) -> ty.Any:
+        """The canonical key of ``dtype``: its ``str`` (byte order and units), a
+        subarray's ``(base key, shape)``, or a structured dtype's itemsize and its
+        fields' ``(name, title, key, offset)`` in order"""
+        if dtype.names is not None:
+            fields = []
+            for name in dtype.names:
+                field, offset, *title = dtype.fields[name]
+                fields.append((name, *(title or [None]), _dtype_key(field), offset))
+            return ("struct", dtype.itemsize, fields)
+        if dtype.subdtype is not None:
+            base, shape = dtype.subdtype
+            return (_dtype_key(base), shape)
+        return dtype.str
+
     @register_serializer(numpy.generic)
     @register_serializer(numpy.ndarray)
     def bytes_repr_numpy(obj: numpy.ndarray, cache: Cache) -> Iterator[bytes]:
-        """The class, dtype (with byte order and field names), shape and C-order data:
-        equal values in any memory layout hash equal"""
+        """The class, dtype (`_dtype_key`), shape and C-order data: equal values in any
+        memory layout hash equal"""
         cls = obj.__class__
-        yield f"{cls.__module__}{cls.__name__}:{obj.dtype.descr}:{obj.shape}:".encode()
+        key = _dtype_key(obj.dtype)
+        yield f"{cls.__module__}{cls.__name__}:{key}:{obj.shape}:".encode()
         if isinstance(obj, numpy.ma.MaskedArray):
             # the data under a mask is not the value: the mask is
             yield b"mask:"
@@ -2890,15 +2906,15 @@ def _register_pandas() -> None:
         yield from bytes_repr_sequence_contents(
             [obj.attrs, obj.index, obj.columns], cache
         )
-        for _, column in obj.items():
-            yield from values_repr(column, cache)
+        for i in range(obj.shape[1]):
+            yield from values_repr(obj.iloc[:, i], cache)
 
     for cls, func in (
         (pandas.Index, bytes_repr_index),
         (pandas.Series, bytes_repr_series),
         (pandas.DataFrame, bytes_repr_dataframe),
     ):
-        if cls not in bytes_repr.registry:
+        if bytes_repr.dispatch(cls) is bytes_repr.registry[object]:
             register_serializer(cls, func)
 
 
