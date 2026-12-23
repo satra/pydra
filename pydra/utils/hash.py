@@ -469,6 +469,9 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
     bytes
         unique representation of the object in a series of bytes
     """
+    if _register_imported_serializers():
+        yield from bytes_repr(obj, cache)
+        return
     cls = obj.__class__
     yield f"{cls.__module__}.{cls.__name__}:{{".encode()
     if is_user_class(cls):
@@ -2833,20 +2836,94 @@ if HAVE_NUMPY:
     @register_serializer(numpy.generic)
     @register_serializer(numpy.ndarray)
     def bytes_repr_numpy(obj: numpy.ndarray, cache: Cache) -> Iterator[bytes]:
-        yield f"{obj.__class__.__module__}{obj.__class__.__name__}:{obj.size}:".encode()
+        """The class, dtype (with byte order and field names), shape and C-order data:
+        equal values in any memory layout hash equal"""
+        cls = obj.__class__
+        yield f"{cls.__module__}{cls.__name__}:{obj.dtype.descr}:{obj.shape}:".encode()
         if isinstance(obj, numpy.ma.MaskedArray):
             # the data under a mask is not the value: the mask is
             yield b"mask:"
             yield numpy.ma.getmaskarray(obj).tobytes(order="C")
         if holds_references(obj.dtype):
             # the bytes of such an array are pointers: digest the elements, at any depth
-            yield f"{obj.dtype}:{obj.shape}:".encode()
             elements = obj.ravel().tolist()
             # the cache is keyed by ``id``, so these temporaries must outlive this call
             cache.keepalive.append(elements)
             yield from bytes_repr_sequence_contents(elements, cache)
         else:
             yield obj.tobytes(order="C")
+
+
+def _register_pandas() -> None:
+    import pandas
+
+    def values_repr(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
+        """The dtype and values of a Series or Index: the repr of an extension dtype and
+        the Index values its repr elides, then its NA mask and factorize values"""
+        dtype = obj.dtype
+        if isinstance(dtype, numpy.dtype):
+            yield bytes(hash_single(obj.to_numpy(), cache))
+            return
+        yield f"{dtype!r}:".encode()
+        for attr in dtype._metadata:
+            value = getattr(dtype, attr)
+            if isinstance(value, pandas.Index):
+                yield bytes(hash_single(value, cache))
+        yield bytes(hash_single(numpy.asarray(obj.isna()), cache))
+        yield bytes(hash_single(obj.array._values_for_factorize()[0], cache))
+
+    def prefix(obj: ty.Any) -> bytes:
+        return f"{obj.__class__.__module__}.{obj.__class__.__name__}:".encode()
+
+    def bytes_repr_index(obj: pandas.Index, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents(list(obj.names), cache)
+        yield from values_repr(obj, cache)
+
+    def bytes_repr_series(obj: pandas.Series, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents([obj.name, obj.attrs, obj.index], cache)
+        yield from values_repr(obj, cache)
+
+    def bytes_repr_dataframe(obj: pandas.DataFrame, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents(
+            [obj.attrs, obj.index, obj.columns], cache
+        )
+        for _, column in obj.items():
+            yield from values_repr(column, cache)
+
+    for cls, func in (
+        (pandas.Index, bytes_repr_index),
+        (pandas.Series, bytes_repr_series),
+        (pandas.DataFrame, bytes_repr_dataframe),
+    ):
+        if cls not in bytes_repr.registry:
+            register_serializer(cls, func)
+
+
+# the serializers of optional libraries, registered once the library is imported
+_OPTIONAL_SERIALIZERS: dict[str, ty.Callable[[], None]] = {"pandas": _register_pandas}
+_optional_registered: set[str] = set()
+_optional_lock = threading.Lock()
+
+
+def _register_imported_serializers() -> bool:
+    """Register the serializers of the optional libraries imported since the last call;
+    whether any were"""
+    pending = [
+        name
+        for name in _OPTIONAL_SERIALIZERS
+        if name not in _optional_registered and name in sys.modules
+    ]
+    if not pending:
+        return False
+    with _optional_lock:
+        for name in pending:
+            if name not in _optional_registered:
+                _OPTIONAL_SERIALIZERS[name]()
+                _optional_registered.add(name)
+    return True
 
 
 NUMPY_CHUNK_LEN = 8192
