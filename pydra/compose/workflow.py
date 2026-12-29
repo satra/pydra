@@ -1,6 +1,7 @@
 import typing as ty
 import inspect
 import warnings
+import weakref
 from typing import dataclass_transform
 import attrs
 from pydra.compose import base
@@ -496,7 +497,11 @@ class LoopTask(WorkflowTask[LoopOutputs]):
         return Workflow.construct(self, dont_cache=True)
 
 
-_loop_classes: dict = {}
+# The loop classes in use, by their body and then by their other parameters; neither is
+# kept alive by it
+_loop_classes: "weakref.WeakKeyDictionary[type, weakref.WeakValueDictionary]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def loop(
@@ -540,7 +545,7 @@ def loop(
     Returns
     -------
     type[LoopTask]
-        The loop's task class, one per set of parameters
+        The loop's task class, one per set of parameters while it is in use
     """
     from pydra.engine.lazy import LazyOutField
     from pydra.engine.loop import LOOP_OUTPUTS, LoopConstructor, LoopSpec
@@ -623,9 +628,11 @@ def loop(
         hooks=hooks,
         resources=resources,
     )
-    key = (spec, environment, hooks, resources)
+    # without the body, which a value of the mapping would keep alive
+    key = (until, spec.carry, index, max_rounds, environment, hooks, resources)
+    made = _loop_classes.setdefault(body, weakref.WeakValueDictionary())
     try:
-        return _loop_classes[key]
+        return made[key]
     except TypeError:  # an unhashable environment, hooks or resources: not kept
         key = None
     except KeyError:
@@ -663,5 +670,5 @@ def loop(
     klass._code_hash = None
     klass._loop = spec
     if key is not None:
-        _loop_classes[key] = klass
+        made[key] = klass
     return klass

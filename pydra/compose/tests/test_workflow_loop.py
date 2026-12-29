@@ -3,7 +3,9 @@ R11). These tests cover the class the factory generates and its construction che
 the runner's growth of a loop is tested in ``pydra/engine/tests/test_loop_runner.py``.
 """
 
+import gc
 import typing as ty
+import weakref
 
 import pytest
 
@@ -170,3 +172,33 @@ def test_until_typed_bool_only():
 
     with pytest.raises(ValueError, match="bool"):
         workflow.loop(Loose, until="done")
+
+
+class _Value:
+    """What a body's constructor captures"""
+
+
+def _made_and_dropped(held_by_body: bool) -> weakref.ref:
+    """Make loops over a body whose constructor captures a value, and with
+    ``held_by_body`` a loop too, and keep only a weak reference to the value"""
+    value, loops = _Value(), []
+
+    def constructor(x: int) -> tuple[int, bool]:
+        assert value and loops
+        step = workflow.add(Halve(x=x, target=1))
+        return step.x, step.done
+
+    body = workflow.define(constructor, outputs=["x", "done"])
+    made = workflow.loop(body, until="done", max_rounds=2)
+    assert workflow.loop(body, until="done", max_rounds=2) is made
+    assert workflow.loop(body, until="done", max_rounds=3) is not made
+    if held_by_body:
+        loops.append(made)
+    return weakref.ref(value)
+
+
+@pytest.mark.parametrize("held_by_body", [False, True])
+def test_a_loop_and_its_body_go_when_nothing_uses_them(held_by_body):
+    gone = _made_and_dropped(held_by_body)
+    gc.collect()
+    assert gone() is None
